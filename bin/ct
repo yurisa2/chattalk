@@ -1,0 +1,1493 @@
+#!/usr/bin/env python3
+"""ct - ChatTalk CT1 v1.0 (V3.2) relay coordinator.
+
+Python 3.9+ standard library and `curl` only. Release boundary: read-only /
+local-draft-only. Neither workers nor ORCH perform external mutations; ORCH
+proposes actions to OP. All parties share one HMAC key (shared-key trust group).
+"""
+import argparse
+import base64
+import contextlib
+import fcntl
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+VERSION = "1.0"
+RESERVED = ("OP", "ORCH")
+WORKER_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,15}$")
+HANDLE_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,15}$")
+ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,40}$")
+INST_RE = re.compile(r"^\d{13}-[0-9a-f]{4}$")
+WORK_MAX = 1500
+CHAT_MAX = 3500
+CHAT_TYPES = ("CHAT", "REPLY", "ALERT")
+TYPES = frozenset("HELLO JOIN_ACK SUPERSEDE ORDER ACK RESULT ERROR CANCEL "
+                  "CONTROL CHAT REPLY ALERT".split())
+HELLO_SKEW = 120
+MP_EXPIRY = 60
+HELLO_BACKOFF = (15, 30, 60, 60, 60)
+DISPATCHING, DISPATCHED, CLAIMED, TERMINAL = 0, 1, 2, 3
+STATE_NAMES = ("DISPATCHING", "DISPATCHED", "CLAIMED", "TERMINAL")
+DEFAULT_UNBLOCK = ("DONE", "MERGE", "OK")
+
+_clock = time.time
+_sleep = time.sleep
+
+
+def now():
+    return _clock()
+
+
+class CtError(Exception):
+    code = "CT_ERROR"
+
+    def __init__(self, msg="", code=None):
+        Exception.__init__(self, msg or self.code)
+        if code:
+            self.code = code
+
+
+class CodecError(CtError):
+    code = "CODEC"
+
+
+class FrameTooLarge(CodecError):
+    code = "FRAME_TOO_LARGE"
+
+
+class PublishRejected(CtError):
+    code = "RELAY_REJECTED"
+
+
+class PublishUnknown(CtError):
+    code = "DELIVERY_UNKNOWN"
+
+
+class QuotaExhausted(CtError):
+    code = "QUOTA_EXHAUSTED"
+
+
+class OrchError(CtError):
+    pass
+
+
+class NoActive(CtError):
+    code = "NO_ACTIVE"
+
+
+# --------------------------------------------------------------------------
+# Wire codec
+# --------------------------------------------------------------------------
+_ENC = {"%": "%25", "|": "%7C", ";": "%3B", "=": "%3D", "\r": "%0D", "\n": "%0A"}
+_BAD_PCT = re.compile(r"%(?![0-9A-Fa-f]{2})")
+_PCT = re.compile(rb"%([0-9A-Fa-f]{2})")
+_KEY_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+
+
+def enc(s):
+    return "".join(_ENC.get(c, c) for c in s)
+
+
+def dec(s):
+    if _BAD_PCT.search(s):
+        raise CodecError("malformed_percent")
+    raw = _PCT.sub(lambda m: bytes([int(m.group(1), 16)]), s.encode("utf-8"))
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise CodecError("bad_utf8")
+
+
+def mac_of(key, head):
+    return hmac.new(key, head.encode("utf-8"), hashlib.sha256).hexdigest()[:16]
+
+
+def new_id():
+    return secrets.token_hex(5)
+
+
+class Frame(object):
+    __slots__ = ("ts", "id", "frm", "to", "type", "body", "wire")
+
+    def __init__(self, ts, fid, frm, to, typ, body, wire):
+        self.ts, self.id, self.frm, self.to = ts, fid, frm, to
+        self.type, self.body, self.wire = typ, body, wire
+
+
+def make_frame(key, frm, to, typ, body, fid=None, ts=None):
+    fid = fid or new_id()
+    ts = int(now() if ts is None else ts)
+    if not ID_RE.match(fid):
+        raise CodecError("bad_id")
+    bs = ";".join("%s=%s" % (k, enc(str(v))) for k, v in body.items()
+                  if v is not None)
+    head = "|".join(["CT1", str(ts), fid, frm, to, typ, bs])
+    wire = head + "|" + mac_of(key, head)
+    limit = CHAT_MAX if typ in CHAT_TYPES else WORK_MAX
+    if len(wire.encode("utf-8")) > limit:
+        raise FrameTooLarge("%s frame exceeds %d bytes" % (typ, limit))
+    return wire
+
+
+def parse_body(raw):
+    body = {}
+    if raw == "":
+        return body
+    for item in raw.split(";"):
+        if "=" not in item:
+            raise CodecError("bad_pair")
+        k, v = item.split("=", 1)
+        if not _KEY_RE.match(k) or "=" in v:
+            raise CodecError("bad_key")
+        if k in body:
+            raise CodecError("duplicate_key")
+        body[k] = dec(v)
+    return body
+
+
+def parse_wire(key, line):
+    line = line.rstrip("\r\n")
+    p = line.split("|")
+    if len(p) != 8 or p[0] != "CT1":
+        raise CodecError("bad_shape")
+    if not re.match(r"^[0-9a-f]{16}$", p[7]):
+        raise CodecError("bad_mac_format")
+    if not hmac.compare_digest(mac_of(key, "|".join(p[:7])), p[7]):
+        raise CodecError("bad_mac")          # verified before any decoding
+    ts, fid, frm, to, typ = p[1:6]
+    if not re.match(r"^\d{1,12}$", ts) or not ID_RE.match(fid):
+        raise CodecError("bad_header")
+    if not HANDLE_RE.match(frm) or not (HANDLE_RE.match(to) or to == "*"):
+        raise CodecError("bad_handle")
+    if typ not in TYPES:
+        raise CodecError("bad_type")
+    limit = CHAT_MAX if typ in CHAT_TYPES else WORK_MAX
+    if len(line.encode("utf-8")) > limit:
+        raise FrameTooLarge("oversize")
+    return Frame(int(ts), fid, frm, to, typ, parse_body(p[6]), line)
+
+
+def build_text_frames(key, frm, to, typ, text, base_id, extra=None):
+    """Return wires for a CHAT/REPLY/ALERT; split into 2..8 parts if needed."""
+    extra = dict(extra or {})
+    body = dict(extra)
+    body["text"] = text
+    try:
+        return [make_frame(key, frm, to, typ, body, fid=base_id)]
+    except FrameTooLarge:
+        pass
+    gid = secrets.token_hex(3)
+    for n in range(2, 9):
+        size = -(-len(text) // n)
+        chunks = [text[i * size:(i + 1) * size] for i in range(n)]
+        if not all(chunks):
+            continue
+        try:
+            wires = []
+            for k, ch in enumerate(chunks, 1):
+                b = dict(extra)
+                b.update({"gid": gid, "part": "%d/%d" % (k, n), "text": ch})
+                wires.append(make_frame(key, frm, to, typ, b,
+                                        fid="%s.%d" % (base_id, k)))
+            return wires
+        except FrameTooLarge:
+            continue
+    raise FrameTooLarge("text does not fit in 8 parts")
+
+
+def mp_add(mp, fr, t):
+    """Feed a CHAT/REPLY/ALERT frame. Returns (body, text) when complete."""
+    b = fr.body
+    if "gid" not in b and "part" not in b:
+        return b, b.get("text", "")
+    m = re.match(r"^(\d)/(\d)$", b.get("part", ""))
+    if not m or not re.match(r"^[0-9a-f]{6}$", b.get("gid", "")):
+        raise CodecError("bad_multipart")
+    k, n = int(m.group(1)), int(m.group(2))
+    if not (2 <= n <= 8 and 1 <= k <= n):
+        raise CodecError("bad_multipart")
+    key = "%s:%s" % (fr.frm, b["gid"])
+    e = mp.get(key)
+    if e is None:
+        e = mp[key] = {"t0": t, "n": n, "parts": {}, "body": {}}
+    if e["n"] != n:
+        raise CodecError("bad_multipart")
+    e["parts"][str(k)] = b.get("text", "")
+    if k == 1 or not e["body"]:
+        e["body"] = dict((x, y) for x, y in b.items()
+                         if x not in ("gid", "part", "text"))
+    if len(e["parts"]) == n:
+        text = "".join(e["parts"][str(i)] for i in range(1, n + 1))
+        body = e["body"]
+        del mp[key]
+        return body, text
+    return None
+
+
+def mp_expire(mp, t):
+    dead = [k for k, e in mp.items() if t - e["t0"] > MP_EXPIRY]
+    for k in dead:
+        del mp[k]
+    return dead
+
+
+# --------------------------------------------------------------------------
+# Runtime directory and state store
+# --------------------------------------------------------------------------
+def home_for(name):
+    return os.environ.get("CT_HOME") or "/tmp/ct-%s" % name
+
+
+def check_dir(path):
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise CtError("runtime dir is a symlink or not a directory: %s" % path)
+    if st.st_uid != os.getuid():
+        raise CtError("runtime dir not owned by current uid: %s" % path)
+    if stat.S_IMODE(st.st_mode) != 0o700:
+        raise CtError("runtime dir must be mode 0700: %s" % path)
+
+
+def check_file_private(path):
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid() \
+            or stat.S_IMODE(st.st_mode) != 0o600:
+        raise CtError("file must be a 0600 regular file owned by you: %s" % path)
+
+
+def ensure_home(path):
+    if not os.path.lexists(path):
+        os.makedirs(path, 0o700)
+        os.chmod(path, 0o700)
+    check_dir(path)
+
+
+def atomic_write(path, data, mode=0o600):
+    d = os.path.dirname(path)
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+    dfd = os.open(d, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+class Store(object):
+    """JSON state file serialised by flock on state.lock."""
+
+    def __init__(self, home, fname, default):
+        self.path = os.path.join(home, fname)
+        self.lockpath = os.path.join(home, "state.lock")
+        self.default = default
+
+    def read(self):
+        try:
+            with open(self.path, "rb") as f:
+                return json.loads(f.read().decode("utf-8"))
+        except FileNotFoundError:
+            return self.default()
+
+    @contextlib.contextmanager
+    def txn(self):
+        lfd = os.open(self.lockpath, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(lfd, fcntl.LOCK_EX)
+            st = self.read()
+            before = json.dumps(st, sort_keys=True)
+            yield st
+            after = json.dumps(st, sort_keys=True)
+            if after != before or not os.path.exists(self.path):
+                atomic_write(self.path, after.encode("utf-8"))
+        finally:
+            os.close(lfd)
+
+
+def write_config(home, cfg):
+    ensure_home(home)
+    atomic_write(os.path.join(home, "config.json"),
+                 json.dumps(cfg, sort_keys=True).encode("utf-8"))
+
+
+def load_config(home):
+    check_dir(home)
+    p = os.path.join(home, "config.json")
+    check_file_private(p)
+    with open(p, "rb") as f:
+        return json.loads(f.read().decode("utf-8"))
+
+
+def mint_token(server="https://ntfy.sh"):
+    alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
+    topic = "".join(secrets.choice(alphabet) for _ in range(24))
+    payload = {"s": server.rstrip("/"), "t": topic, "k": secrets.token_hex(32)}
+    return "ct1_" + base64.urlsafe_b64encode(
+        json.dumps(payload, sort_keys=True).encode()).decode().rstrip("=")
+
+
+def decode_token(tok):
+    if not tok.startswith("ct1_"):
+        raise CtError("bad token")
+    raw = tok[4:]
+    raw += "=" * (-len(raw) % 4)
+    try:
+        d = json.loads(base64.urlsafe_b64decode(raw.encode()).decode())
+        bytes.fromhex(d["k"])
+        return {"server": d["s"], "topic": d["t"], "key": d["k"]}
+    except Exception:
+        raise CtError("bad token")
+
+
+# --------------------------------------------------------------------------
+# Transport adapter: publish(line) / stream(since_cursor)
+# --------------------------------------------------------------------------
+class Transport(object):
+    pub_timeout = 15
+    poll_mode = False
+    max_retry_after = 60
+    max_429_retries = 3
+
+    def __init__(self, server, topic, bearer=None, home=None):
+        self.url = "%s/%s" % (server.rstrip("/"), topic)
+        self.hdr = []
+        if bearer:
+            hp = os.path.join(home or "/tmp", "bearer.hdr")
+            atomic_write(hp, ("Authorization: Bearer %s\n" % bearer).encode())
+            self.hdr = ["-H", "@" + hp]
+
+    def publish(self, line):
+        tries = 0
+        while True:
+            code, retry_after = self._post(line)
+            if 200 <= code < 300:
+                return True
+            if code == 429:
+                if retry_after is not None and retry_after <= self.max_retry_after \
+                        and tries < self.max_429_retries:
+                    tries += 1
+                    _sleep(retry_after)
+                    continue
+                raise QuotaExhausted("QUOTA_EXHAUSTED")
+            raise PublishRejected("http %d" % code)
+
+    def _post(self, line):
+        cmd = ["curl", "-sS", "--max-time", str(self.pub_timeout), "-X", "POST",
+               "--data-binary", "@-", "-o", "/dev/null", "-D", "-"] \
+            + self.hdr + [self.url]
+        try:
+            p = subprocess.run(cmd, input=line.encode("utf-8"),
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except OSError as e:
+            raise PublishRejected("curl: %s" % e)
+        if p.returncode != 0:
+            if p.returncode in (6, 7):
+                raise PublishRejected("connect failed")
+            raise PublishUnknown("curl exit %d" % p.returncode)
+        code, ra = 0, None
+        for h in p.stdout.decode("latin-1").splitlines():
+            m = re.match(r"^HTTP/\S+\s+(\d{3})", h)
+            if m:
+                code, ra = int(m.group(1)), None
+            m = re.match(r"^retry-after:\s*(\d+)\s*$", h, re.I)
+            if m:
+                ra = int(m.group(1))
+        if code == 0:
+            raise PublishUnknown("no status")
+        return code, ra
+
+    def stream(self, since, timeout):
+        url = "%s/json?since=%s" % (self.url, since or "all")
+        if self.poll_mode:
+            url += "&poll=1"
+        cmd = ["curl", "-sS", "-N", "--max-time", str(max(1, int(timeout)))] \
+            + self.hdr + [url]
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL)
+        try:
+            for raw in p.stdout:
+                try:
+                    m = json.loads(raw.decode("utf-8"))
+                except ValueError:
+                    continue
+                if m.get("event") == "message":
+                    yield m.get("id"), m.get("message", "")
+        finally:
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+            p.stdout.close()
+
+
+# --------------------------------------------------------------------------
+# Node base
+# --------------------------------------------------------------------------
+class Node(object):
+    STATE_FILE = ""
+    OUTBOX = "outbox"
+
+    def __init__(self, name, home=None, transport=None):
+        self.name = name
+        self.home = home or home_for(name)
+        self.cfg = load_config(self.home)
+        self.key = bytes.fromhex(self.cfg["key"])
+        self.t = transport or Transport(self.cfg["server"], self.cfg["topic"],
+                                        self.cfg.get("bearer"), self.home)
+        self.store = Store(self.home, self.STATE_FILE, self.default_state)
+
+    def default_state(self):
+        return {"cursor": None, "seen_ids": {}, "mp": {}, "notes": []}
+
+    def frame(self, to, typ, body, fid=None):
+        return make_frame(self.key, self.name, to, typ, body, fid=fid)
+
+    def queue(self, st, wire):
+        fid = wire.split("|")[2]
+        st[self.OUTBOX].append({"id": fid, "wire": wire})
+
+    def flush(self):
+        """Publish queued frames in order. Returns True when queue is empty."""
+        while True:
+            st = self.store.read()
+            q = st[self.OUTBOX]
+            if not q:
+                return True
+            item = q[0]
+            try:
+                self.t.publish(item["wire"])
+            except (PublishRejected, PublishUnknown):
+                return False
+            with self.store.txn() as s:
+                if s[self.OUTBOX] and s[self.OUTBOX][0]["wire"] == item["wire"]:
+                    s[self.OUTBOX].pop(0)
+
+    def after_frame(self):
+        self.flush()
+
+    def housekeeping(self):
+        pass
+
+    def poll(self, timeout=5, until=None):
+        t0 = time.time()
+        n = 0
+        cursor = self.store.read().get("cursor")
+        gen = self.t.stream(cursor, timeout)
+        try:
+            for cur, line in gen:
+                n += 1
+                try:
+                    fr = parse_wire(self.key, line)
+                except CodecError:
+                    fr = None
+                with self.store.txn() as st:
+                    st["cursor"] = cur
+                    if fr is not None:
+                        self.handle(st, fr)
+                self.after_frame()
+                if until and until():
+                    break
+        finally:
+            gen.close()
+        self.housekeeping()
+        if n == 0 and time.time() - t0 < 0.5:
+            _sleep(0.3)
+        return n
+
+    def handle(self, st, fr):
+        raise NotImplementedError
+
+
+def prune_seen(seen, limit=2000):
+    if len(seen) > limit + 500:
+        for k in sorted(seen, key=lambda x: seen[x])[:len(seen) - limit]:
+            del seen[k]
+
+
+# --------------------------------------------------------------------------
+# Worker
+# --------------------------------------------------------------------------
+def new_inst():
+    return "%013d-%s" % (int(now() * 1000), secrets.token_hex(2))
+
+
+class Worker(Node):
+    STATE_FILE = "worker_state.json"
+
+    def default_state(self):
+        return {"name": self.name, "inst": None, "gen": None, "state": "JOINING",
+                "halt_epoch": 0, "hello_tries": 0, "next_hello_at": 0,
+                "cursor": None, "queue": [], "pending_join_orders": [],
+                "active": None, "pending_terminal": None,
+                "last_completed_order_id": None, "done_ids": [],
+                "outbox": [], "seen_ids": {}, "mp": {}, "notes": []}
+
+    def init_state(self):
+        """(Re)join: fresh instance id; any older instance gets superseded."""
+        with self.store.txn() as st:
+            st.clear()
+            st.update(self.default_state())
+            st["inst"] = new_inst()
+        return self.store.read()
+
+    # ---- frame handling ---------------------------------------------------
+    def handle(self, st, fr):
+        if fr.frm == self.name or fr.to not in (self.name, "*"):
+            return
+        if fr.frm != "ORCH":
+            return
+        if fr.type == "JOIN_ACK":
+            self.on_join_ack(st, fr)
+        elif fr.type == "SUPERSEDE":
+            if fr.body.get("inst") == st["inst"]:
+                self.kill_active(st)
+                st["active"] = None
+                st["queue"] = []
+                st["state"] = "SUPERSEDED"
+        elif fr.type == "ORDER":
+            self.on_order(st, fr)
+        elif fr.type == "CANCEL":
+            self.on_cancel(st, fr)
+
+    def on_join_ack(self, st, fr):
+        b = fr.body
+        if b.get("inst") != st["inst"] or st["state"] != "JOINING":
+            return
+        try:
+            st["gen"] = int(b["gen"])
+            epoch = int(b.get("halt_epoch", 0))
+        except (KeyError, ValueError):
+            return
+        st["state"] = "ACTIVE"
+        self.advance_epoch(st, epoch)
+        pend, st["pending_join_orders"] = st["pending_join_orders"], []
+        for o in pend:
+            self.accept_order(st, o)
+
+    def on_order(self, st, fr):
+        b = fr.body
+        try:
+            o = {"oid": fr.id, "task": b["task"], "focus": b.get("focus", ""),
+                 "target_inst": b["target_inst"],
+                 "target_gen": int(b["target_gen"]),
+                 "halt_epoch": int(b["halt_epoch"])}
+        except (KeyError, ValueError):
+            return
+        if o["target_inst"] != st["inst"]:
+            return
+        if st["state"] == "JOINING":
+            if not any(x["oid"] == o["oid"] for x in st["pending_join_orders"]):
+                st["pending_join_orders"].append(o)
+            return
+        self.accept_order(st, o)
+
+    def accept_order(self, st, o):
+        if st["state"] != "ACTIVE" or o["target_gen"] != st["gen"]:
+            return
+        known = [x["oid"] for x in st["queue"]] + st["done_ids"]
+        if st["active"]:
+            known.append(st["active"]["order"]["oid"])
+        if o["oid"] in known:
+            return
+        if o["halt_epoch"] < st["halt_epoch"]:
+            return
+        self.advance_epoch(st, o["halt_epoch"])
+        st["queue"].append(o)
+
+    def advance_epoch(self, st, epoch):
+        if epoch > st["halt_epoch"]:
+            st["halt_epoch"] = epoch
+            self.cancel_older(st, epoch)
+
+    def cancel_older(self, st, epoch):
+        st["queue"] = [o for o in st["queue"] if o["halt_epoch"] >= epoch]
+        a = st["active"]
+        if a and a["order"]["halt_epoch"] < epoch:
+            self.kill_active(st)
+            st["active"] = None
+
+    def on_cancel(self, st, fr):
+        b = fr.body
+        if b.get("scope") == "ALL":
+            try:
+                epoch = int(b["halt_epoch"])
+            except (KeyError, ValueError):
+                return
+            self.advance_epoch(st, epoch)     # no-op when already at epoch
+            self.cancel_older(st, epoch)
+        elif b.get("oid"):
+            oid = b["oid"]
+            st["queue"] = [o for o in st["queue"] if o["oid"] != oid]
+            a = st["active"]
+            if a and a["order"]["oid"] == oid:
+                self.kill_active(st)
+                st["active"] = None
+
+    @staticmethod
+    def kill_active(st):
+        a = st.get("active")
+        if a and a.get("pgid"):
+            try:
+                os.killpg(a["pgid"], signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+    # ---- joining ----------------------------------------------------------
+    def maybe_hello(self):
+        with self.store.txn() as st:
+            if st["state"] != "JOINING":
+                return
+            t = now()
+            if t < st["next_hello_at"]:
+                return
+            if st["hello_tries"] >= len(HELLO_BACKOFF):
+                st["state"] = "JOIN_FAILED"
+                return
+            wire = self.frame("ORCH", "HELLO", {"inst": st["inst"]})
+            st["outbox"] = [x for x in st["outbox"]
+                            if x["wire"].split("|")[5] != "HELLO"]
+            self.queue(st, wire)
+            st["next_hello_at"] = t + HELLO_BACKOFF[st["hello_tries"]]
+            st["hello_tries"] += 1
+
+    def tick(self):
+        self.flush_terminal()
+        self.maybe_hello()
+        self.flush()
+
+    # ---- terminal frames ----------------------------------------------------
+    def finish(self, typ, fields):
+        with self.store.txn() as st:
+            a = st["active"]
+            if not a:
+                raise NoActive("no active order")
+            oid = a["order"]["oid"]
+            pt = st["pending_terminal"]
+            if not pt or pt["order_id"] != oid:
+                body = {"oid": oid, "inst": st["inst"], "gen": st["gen"]}
+                body.update(fields)
+                fid = new_id()
+                wire = make_frame(self.key, self.name, "ORCH", typ, body, fid=fid)
+                st["pending_terminal"] = {"order_id": oid, "frame_id": fid,
+                                          "wire_frame": wire}
+        return self.flush_terminal()
+
+    def flush_terminal(self):
+        st = self.store.read()
+        pt = st["pending_terminal"]
+        if not pt:
+            return True
+        try:
+            self.t.publish(pt["wire_frame"])
+        except (PublishRejected, PublishUnknown):
+            return False
+        with self.store.txn() as s:          # best-effort post-2xx bookkeeping
+            cur = s["pending_terminal"]
+            if cur and cur["frame_id"] == pt["frame_id"]:
+                s["pending_terminal"] = None
+                a = s["active"]
+                if a and a["order"]["oid"] == pt["order_id"]:
+                    s["active"] = None
+                s["last_completed_order_id"] = pt["order_id"]
+                s["done_ids"] = (s["done_ids"] + [pt["order_id"]])[-200:]
+        return True
+
+    # ---- claiming -----------------------------------------------------------
+    def claim(self, st):
+        o = st["queue"].pop(0)
+        st["active"] = {"order": o, "h": "CLAIMED"}
+        self.queue(st, self.frame("ORCH", "ACK", {
+            "oid": o["oid"], "inst": st["inst"], "gen": st["gen"]}))
+        return o
+
+    def can_claim(self, st):
+        return (st["state"] == "ACTIVE" and st["queue"] and not st["active"]
+                and not st["pending_terminal"])
+
+    # ---- interactive mode ---------------------------------------------------
+    def next_order(self, timeout=30, resume_active=False, abandon_active=False):
+        """Returns (exit_code, dict)."""
+        deadline = time.time() + (timeout or 0)
+        self.tick()
+        st = self.store.read()
+        a = st["active"]
+        if a:
+            if a["h"] in ("LAUNCHING", "HANDED_OFF"):
+                if resume_active:
+                    with self.store.txn() as s:
+                        s["active"]["h"] = "HANDED_OFF"
+                    return 0, self.order_out(self.store.read(), a["order"])
+                if abandon_active:
+                    self.finish("ERROR", {"reason": "handoff_uncertain"})
+                else:
+                    return 3, {"state": "HANDOFF_UNCERTAIN",
+                               "oid": a["order"]["oid"]}
+            elif a["h"] == "CLAIMED":
+                return 0, self.handoff(a["order"])
+        while True:
+            self.tick()
+            st = self.store.read()
+            if st["state"] == "SUPERSEDED":
+                return 4, {"state": "SUPERSEDED"}
+            if st["state"] == "JOIN_FAILED":
+                return 5, {"state": "JOIN_FAILED"}
+            if self.can_claim(st):
+                with self.store.txn() as s:
+                    o = self.claim(s)
+                self.flush()
+                return 0, self.handoff(o)
+            if time.time() >= deadline:
+                return 2, {"state": "NO_ORDER"}
+            self.poll(min(5, max(1, int(deadline - time.time()))),
+                      until=lambda: self.can_claim(self.store.read()))
+
+    def order_out(self, st, o):
+        d = dict(o)
+        d.update({"inst": st["inst"], "gen": st["gen"]})
+        return d
+
+    def handoff(self, o):
+        with self.store.txn() as s:
+            s["active"]["h"] = "LAUNCHING"
+        out = self.order_out(self.store.read(), o)
+        sys.stdout.write(json.dumps(out, sort_keys=True) + "\n")
+        sys.stdout.flush()
+        with self.store.txn() as s:
+            if s["active"] and s["active"]["order"]["oid"] == o["oid"]:
+                s["active"]["h"] = "HANDED_OFF"
+        out["_printed"] = True
+        return out
+
+    # ---- spawner mode -------------------------------------------------------
+    def recover_spawner(self):
+        st = self.store.read()
+        a = st["active"]
+        if not a:
+            return
+        if a["h"] in ("LAUNCHING", "HANDED_OFF"):
+            self.finish("ERROR", {"reason": "handoff_uncertain"})
+        elif a["h"] == "RUNNING":
+            self.kill_active({"active": a})
+            self.finish("ERROR", {"reason": "worker_restarted"})
+
+    def run_worker(self, cmd, max_loops=None):
+        self.proc = None
+        self.recover_spawner()
+        loops = 0
+        while True:
+            loops += 1
+            self.tick()
+            st = self.store.read()
+            if st["state"] == "SUPERSEDED":
+                self.reap(kill=True)
+                return 4
+            if st["state"] == "JOIN_FAILED":
+                return 5
+            self.check_child()
+            st = self.store.read()
+            claimed = st["active"] and st["active"]["h"] == "CLAIMED"
+            if self.proc is None and (claimed or self.can_claim(st)):
+                self.launch(cmd)
+            if max_loops is not None and loops >= max_loops:
+                return 0
+            self.poll(2, until=lambda: self.proc is not None
+                      and self.proc.poll() is not None)
+
+    def reap(self, kill=False):
+        if self.proc is not None:
+            if kill and self.proc.poll() is None:
+                try:
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            try:
+                self.proc.wait(timeout=5)
+            except Exception:
+                pass
+            self.proc = None
+
+    def launch(self, cmd):
+        with self.store.txn() as s:
+            if s["active"] and s["active"]["h"] == "CLAIMED":
+                o = s["active"]["order"]          # claimed, never launched
+            else:
+                o = self.claim(s)
+            s["active"]["h"] = "LAUNCHING"        # persisted before spawn
+        self.flush()
+        runs = os.path.join(self.home, "runs")
+        os.makedirs(runs, 0o700, exist_ok=True)
+        outp = os.path.join(runs, "%s.out" % o["oid"])
+        env = dict(os.environ)
+        env.update({"CT_ORDER_ID": o["oid"], "CT_TASK": o["task"],
+                    "CT_FOCUS": o["focus"], "CT_NAME": self.name,
+                    "CT_HALT_EPOCH": str(o["halt_epoch"]),
+                    "CT_ORDER_JSON": json.dumps(o, sort_keys=True)})
+        try:
+            with open(outp, "wb") as fo:
+                self.proc = subprocess.Popen(["/bin/sh", "-c", cmd], env=env,
+                                             stdout=fo, stderr=subprocess.STDOUT,
+                                             start_new_session=True)
+        except OSError:
+            self.finish("ERROR", {"reason": "launch_failed"})
+            return
+        self.proc_oid = o["oid"]
+        with self.store.txn() as s:
+            a = s["active"]
+            if a and a["order"]["oid"] == o["oid"]:
+                a["h"] = "RUNNING"
+                a["pid"] = self.proc.pid
+                a["pgid"] = self.proc.pid
+
+    def check_child(self):
+        if self.proc is None:
+            return
+        rc = self.proc.poll()
+        if rc is None:
+            return
+        oid = self.proc_oid
+        self.proc = None
+        st = self.store.read()
+        a = st["active"]
+        if not a or a["order"]["oid"] != oid:
+            return                                 # cancelled meanwhile
+        outp = os.path.join(self.home, "runs", "%s.out" % oid)
+        last = ""
+        try:
+            with open(outp, "rb") as f:
+                lines = [x for x in f.read().decode("utf-8", "replace")
+                         .splitlines() if x.strip()]
+            last = lines[-1].strip() if lines else ""
+        except OSError:
+            pass
+        if rc == 0:
+            m = re.match(r"^VERDICT=(\S+)(?:\s+LINK=(\S+))?", last)
+            if m:
+                self.finish("RESULT", {"verdict": m.group(1), "link": m.group(2)})
+            else:
+                self.finish("RESULT", {"verdict": "OK", "note": last[:200]})
+        else:
+            self.finish("ERROR", {"reason": "exit_%d" % rc})
+
+
+# --------------------------------------------------------------------------
+# ORCH
+# --------------------------------------------------------------------------
+class Orch(Node):
+    STATE_FILE = "fleet.json"
+    OUTBOX = "pending_controls"
+
+    def default_state(self):
+        return {"cursor": None, "workers": {}, "retired_insts": [],
+                "attempts": {}, "halt_epoch": 0, "paused": False,
+                "pending_controls": [], "control_outcomes": {},
+                "seen_ids": {}, "events": [], "mp": {}, "notes": []}
+
+    # ---- helpers ------------------------------------------------------------
+    def emit(self, st, kind, **kw):
+        e = {"event": kind, "ts": int(now())}
+        e.update(kw)
+        st["events"].append(e)
+
+    @staticmethod
+    def advance(att, state):
+        if state > att["state"]:
+            att["state"] = state
+
+    def terminate(self, st, att, outcome, **kw):
+        att["state"] = TERMINAL
+        att["outcome"] = outcome
+        att.update(kw)
+
+    def build_order(self, st, att):
+        w = st["workers"].get(att["worker"])
+        if not w:
+            return False
+        att["inst"], att["gen"] = w["inst"], w["gen"]
+        att["halt_epoch"] = st["halt_epoch"]
+        att["wire"] = make_frame(self.key, "ORCH", att["worker"], "ORDER", {
+            "task": att["task"], "focus": att["focus"],
+            "target_inst": w["inst"], "target_gen": w["gen"],
+            "halt_epoch": st["halt_epoch"]}, fid=att["id"])
+        return True
+
+    # ---- dependencies ---------------------------------------------------------
+    def dep_status(self, st, oid, unblock):
+        a = st["attempts"].get(oid)
+        hops = 0
+        while a is not None and a.get("retried_by") and hops < 50:
+            a = st["attempts"].get(a["retried_by"])
+            hops += 1
+        if a is None or a["state"] < TERMINAL:
+            return "WAIT"
+        if a["outcome"] == "RESULT":
+            return "OK" if a.get("verdict") in unblock else "REJECT"
+        return "REJECT"
+
+    def eval_deps(self, st):
+        changed = True
+        while changed:
+            changed = False
+            for att in list(st["attempts"].values()):
+                if not att.get("held") or att["state"] >= TERMINAL:
+                    continue
+                sts = [self.dep_status(st, d, att["unblock_on"])
+                       for d in att["deps"]]
+                bad = [d for d, s in zip(att["deps"], sts) if s == "REJECT"]
+                if bad:
+                    self.terminate(st, att, "BLOCKED_DEPENDENCY", blocked_by=bad[0])
+                    self.emit(st, "BLOCKED_DEPENDENCY", oid=att["id"],
+                              blocked_by=bad[0])
+                    changed = True
+                elif all(s == "OK" for s in sts) and not st["paused"]:
+                    if self.build_order(st, att):
+                        att["held"] = False
+                    else:
+                        self.terminate(st, att, "BLOCKED_DEPENDENCY",
+                                       blocked_by="unknown_worker")
+                    changed = True
+
+    def would_cycle(self, st, new_id_, deps):
+        graph = dict((k, list(v.get("deps", []))) for k, v in st["attempts"].items())
+        graph[new_id_] = list(deps)
+        seen, stack = set(), list(deps)
+        while stack:
+            n = stack.pop()
+            if n == new_id_:
+                return True
+            if n in seen:
+                continue
+            seen.add(n)
+            stack.extend(graph.get(n, []))
+        return False
+
+    # ---- public order API -------------------------------------------------------
+    def create_order(self, to, task, focus="", oid=None, deps=(),
+                     unblock_on=DEFAULT_UNBLOCK, retry_of=None):
+        oid = oid or "o" + secrets.token_hex(4)
+        deps = list(deps)
+        with self.store.txn() as st:
+            if not ID_RE.match(oid) or oid in st["attempts"]:
+                raise OrchError("bad or duplicate order id", "BAD_ID")
+            if st["paused"]:
+                raise OrchError("fleet is paused", "PAUSED")
+            if to not in st["workers"]:
+                raise OrchError("unknown worker %s" % to, "UNKNOWN_WORKER")
+            if not re.match(r"^[A-Z][A-Z0-9_]{0,31}$", task):
+                raise OrchError("bad task", "BAD_TASK")
+            if self.would_cycle(st, oid, deps):
+                raise OrchError("dependency cycle", "DEPENDENCY_CYCLE")
+            if retry_of:
+                orig = st["attempts"].get(retry_of)
+                if not orig:
+                    raise OrchError("unknown retry_of", "BAD_ID")
+                orig["retried_by"] = oid
+            att = {"id": oid, "seq": len(st["attempts"]), "worker": to, "task": task, "focus": focus,
+                   "state": DISPATCHING, "deps": deps, "held": bool(deps),
+                   "unblock_on": list(unblock_on), "wire": None, "outcome": None}
+            if not deps:
+                if not self.build_order(st, att):
+                    raise OrchError("unknown worker", "UNKNOWN_WORKER")
+            st["attempts"][oid] = att          # pre-registered before publish
+            self.eval_deps(st)
+        self.flush()
+        return oid
+
+    def dispatch_pending(self):
+        while True:
+            st = self.store.read()
+            todo = [a for a in st["attempts"].values()
+                    if a["state"] == DISPATCHING and not a.get("held")
+                    and a.get("wire")]
+            if not todo:
+                return True
+            att = sorted(todo, key=lambda a: a["seq"])[0]
+            try:
+                self.t.publish(att["wire"])
+            except (PublishRejected, PublishUnknown):
+                with self.store.txn() as s:
+                    s["attempts"][att["id"]]["pub_fail"] = \
+                        s["attempts"][att["id"]].get("pub_fail", 0) + 1
+                return False
+            with self.store.txn() as s:
+                a = s["attempts"][att["id"]]
+                a["published"] = True
+                if a["state"] == DISPATCHING:     # never regress
+                    a["state"] = DISPATCHED
+
+    def flush(self):
+        # Controls first (CANCEL ALL, JOIN_ACK, replies), then dispatches.
+        if not Node.flush(self):
+            return False
+        return self.dispatch_pending()
+
+    # ---- frame handling -----------------------------------------------------------
+    def housekeeping(self):
+        with self.store.txn() as st:
+            for k in mp_expire(st["mp"], now()):
+                self.emit(st, "multipart_incomplete", key=k)
+
+    def handle(self, st, fr):
+        if fr.frm == "ORCH":
+            return
+        if fr.type == "CONTROL":
+            if fr.frm == "OP" and fr.to == "ORCH":
+                self.on_control(st, fr)
+            return
+        if fr.to != "ORCH":
+            return
+        if fr.type == "HELLO":
+            self.on_hello(st, fr)
+            return
+        if fr.id in st["seen_ids"]:
+            return
+        st["seen_ids"][fr.id] = fr.ts
+        prune_seen(st["seen_ids"])
+        if fr.type == "ACK":
+            self.on_ack(st, fr)
+        elif fr.type in ("RESULT", "ERROR"):
+            self.on_terminal(st, fr)
+        elif fr.type == "CHAT" and fr.frm == "OP":
+            r = mp_add(st["mp"], fr, now())
+            if r:
+                body, text = r
+                self.emit(st, "CHAT", re=body.get("hid", fr.id), text=text)
+
+    def on_hello(self, st, fr):
+        name, t = fr.frm, now()
+        inst = fr.body.get("inst", "")
+        if name in RESERVED or not WORKER_RE.match(name) or not INST_RE.match(inst):
+            return
+        if t - fr.ts > HELLO_SKEW or fr.ts > t + HELLO_SKEW:
+            return
+        if inst in st["retired_insts"]:
+            return
+        cur = st["workers"].get(name)
+        if cur and cur["inst"] == inst:
+            gen = cur["gen"]                    # lost JOIN_ACK: resend
+        else:
+            gen = (cur["gen"] + 1) if cur else 1
+            if cur:
+                st["retired_insts"].append(cur["inst"])
+                st["retired_insts"] = st["retired_insts"][-500:]
+                for att in st["attempts"].values():
+                    if att["worker"] == name and att["state"] < TERMINAL \
+                            and not att.get("held"):
+                        self.terminate(st, att, "ORPHANED")
+                        self.emit(st, "ORPHANED", oid=att["id"], worker=name)
+                self.queue(st, self.frame(name, "SUPERSEDE", {
+                    "inst": cur["inst"], "gen": gen}))
+            st["workers"][name] = {"inst": inst, "gen": gen, "joined": int(t)}
+            self.emit(st, "WORKER_JOINED", worker=name, gen=gen)
+        self.queue(st, self.frame(name, "JOIN_ACK", {
+            "inst": inst, "gen": gen, "halt_epoch": st["halt_epoch"]}))
+        self.eval_deps(st)
+
+    def match_attempt(self, st, fr):
+        att = st["attempts"].get(fr.body.get("oid", ""))
+        if not att or att["worker"] != fr.frm:
+            return None
+        if att.get("inst") != fr.body.get("inst"):
+            return None
+        return att
+
+    def on_ack(self, st, fr):
+        att = self.match_attempt(st, fr)
+        if att and att["state"] < TERMINAL:
+            self.advance(att, CLAIMED)
+
+    def on_terminal(self, st, fr):
+        att = self.match_attempt(st, fr)
+        if not att or att["state"] >= TERMINAL:
+            return
+        if fr.type == "RESULT":
+            self.terminate(st, att, "RESULT", verdict=fr.body.get("verdict", ""),
+                           link=fr.body.get("link", ""), note=fr.body.get("note", ""))
+            self.emit(st, "RESULT", oid=att["id"], worker=att["worker"],
+                      verdict=att["verdict"], link=att["link"])
+        else:
+            self.terminate(st, att, "ERROR", reason=fr.body.get("reason", ""))
+            self.emit(st, "ERROR", oid=att["id"], worker=att["worker"],
+                      reason=att["reason"])
+        self.eval_deps(st)
+
+    # ---- operator control --------------------------------------------------------------
+    def reply_frame(self, st, hid, text, extra=None):
+        body = {"re": hid, "halt_epoch": st["halt_epoch"], "text": text[:1000]}
+        body.update(extra or {})
+        return make_frame(self.key, "ORCH", "OP", "REPLY", body, fid="R-" + hid)
+
+    def on_control(self, st, fr):
+        hid, t = fr.id, now()
+        co = st["control_outcomes"]
+        if hid in co:                              # before seen_ids / freshness
+            wire = co[hid]["wire"]
+            if not any(x["wire"] == wire for x in st["pending_controls"]):
+                st["pending_controls"].append({"id": "R-" + hid, "wire": wire})
+            return
+        if fr.ts < t - HELLO_SKEW or fr.ts > t + HELLO_SKEW:
+            self.emit(st, "stale_control", id=hid)
+            return
+        if hid in st["seen_ids"]:
+            return
+        st["seen_ids"][hid] = fr.ts
+        cmd = fr.body.get("cmd", "")
+        if cmd == "halt":
+            st["halt_epoch"] += 1
+            st["paused"] = True
+            for att in st["attempts"].values():
+                if att["state"] < TERMINAL:
+                    self.terminate(st, att, "CANCELLED")
+            self.queue(st, make_frame(self.key, "ORCH", "*", "CANCEL", {
+                "scope": "ALL", "halt_epoch": st["halt_epoch"]}))
+            text = "halted halt_epoch=%d" % st["halt_epoch"]
+        elif cmd == "resume":
+            st["paused"] = False
+            self.eval_deps(st)
+            text = "resumed halt_epoch=%d" % st["halt_epoch"]
+        elif cmd == "status":
+            text = self.status_text(st)
+        else:
+            text = "unknown_command"
+        wire = self.reply_frame(st, hid, text)
+        co[hid] = {"wire": wire, "ts": int(t)}
+        if len(co) > 200:
+            for k in sorted(co, key=lambda x: co[x]["ts"])[:len(co) - 200]:
+                del co[k]
+        for k in [k for k in co if t - co[k]["ts"] > 86400]:
+            del co[k]
+        self.queue(st, wire)
+
+    @staticmethod
+    def status_text(st):
+        counts = {}
+        for a in st["attempts"].values():
+            k = a["outcome"] if a["state"] == TERMINAL else STATE_NAMES[a["state"]]
+            counts[k] = counts.get(k, 0) + 1
+        ws = ",".join("%s:gen%d" % (k, v["gen"])
+                      for k, v in sorted(st["workers"].items()))
+        cs = ",".join("%s=%d" % kv for kv in sorted(counts.items()))
+        return "paused=%s halt_epoch=%d workers=[%s] attempts=[%s]" % (
+            str(st["paused"]).lower(), st["halt_epoch"], ws, cs)
+
+    def reply(self, re_id, text, alert=False):
+        with self.store.txn() as st:
+            wires = build_text_frames(
+                self.key, "ORCH", "OP", "ALERT" if alert else "REPLY", text,
+                "A-" + re_id if alert else "T-" + re_id + "-" + new_id()[:4],
+                {"re": re_id})
+            for w in wires:
+                self.queue(st, w)
+        self.flush()
+
+    def recover(self):
+        """Startup: pending controls first; honours paused/halt_epoch state."""
+        return self.flush()
+
+    def next_event(self, timeout=30):
+        deadline = time.time() + timeout
+        self.recover()
+        while True:
+            with self.store.txn() as st:
+                if st["events"]:
+                    return st["events"].pop(0)
+            if time.time() >= deadline:
+                return None
+            self.poll(min(5, max(1, int(deadline - time.time()))),
+                      until=lambda: bool(self.store.read()["events"]))
+            self.flush()
+
+
+# --------------------------------------------------------------------------
+# OP (operator)
+# --------------------------------------------------------------------------
+RANK = {"RELAY_REJECTED": 0, "DELIVERY_UNKNOWN": 1, "RELAY_ACCEPTED": 2,
+        "ORCH_CONFIRMED": 3}
+
+
+class Op(Node):
+    STATE_FILE = "op_state.json"
+
+    def default_state(self):
+        return {"cursor": None, "says": {}, "seen_ids": {}, "mp": {},
+                "notes": [], "outbox": []}
+
+    def handle(self, st, fr):
+        if fr.to != self.name or fr.frm != "ORCH" or fr.type not in ("REPLY", "ALERT"):
+            return
+        r = mp_add(st["mp"], fr, now())
+        if not r:
+            return
+        body, text = r
+        s = st["says"].get(body.get("re", ""))
+        if s is not None:
+            s["state"] = "ORCH_CONFIRMED"
+            s["reply"] = text
+
+    def housekeeping(self):
+        with self.store.txn() as st:
+            for k in mp_expire(st["mp"], now()):
+                st["notes"].append("multipart_incomplete %s" % k)
+
+    def say(self, text, retry_id=None, wait=20):
+        hid = retry_id or "H" + secrets.token_hex(4)
+        with self.store.txn() as st:
+            prev = st["says"].get(hid)
+            if prev and not text:
+                text = prev["text"]
+            kind = "CONTROL" if text.startswith("!") else "CHAT"
+            cmd = text[1:].split()[0] if kind == "CONTROL" and text[1:].split() else ""
+            st["says"][hid] = {"text": text, "kind": kind,
+                               "state": (prev or {}).get("state", "DELIVERY_UNKNOWN"),
+                               "reply": (prev or {}).get("reply")}
+        if kind == "CONTROL":
+            wires = [make_frame(self.key, self.name, "ORCH", "CONTROL",
+                                {"cmd": cmd}, fid=hid)]
+        else:
+            wires = build_text_frames(self.key, self.name, "ORCH", "CHAT", text,
+                                      hid, {"hid": hid})
+        outcome = None
+        for i, w in enumerate(wires):
+            try:
+                self.t.publish(w)
+            except PublishRejected:
+                outcome = "RELAY_REJECTED" if i == 0 else "DELIVERY_UNKNOWN"
+                break
+            except PublishUnknown:
+                outcome = "DELIVERY_UNKNOWN"
+                break
+            except QuotaExhausted:
+                self.set_state(hid, "RELAY_REJECTED")
+                raise
+        self.set_state(hid, outcome or "RELAY_ACCEPTED")
+        if self.store.read()["says"][hid]["state"] != "RELAY_REJECTED" and wait:
+            end = time.time() + wait
+            while time.time() < end and \
+                    self.store.read()["says"][hid]["state"] != "ORCH_CONFIRMED":
+                self.poll(min(5, max(1, int(end - time.time()))), until=lambda:
+                          self.store.read()["says"][hid]["state"] == "ORCH_CONFIRMED")
+        s = self.store.read()["says"][hid]
+        return {"id": hid, "state": s["state"], "reply": s.get("reply")}
+
+    def set_state(self, hid, new):
+        with self.store.txn() as st:
+            s = st["says"][hid]
+            if s["state"] == "ORCH_CONFIRMED":
+                return
+            if s["state"] == "RELAY_ACCEPTED" and new != "ORCH_CONFIRMED":
+                return                       # accepted is sticky
+            s["state"] = new
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+def out(obj):
+    sys.stdout.write(json.dumps(obj, sort_keys=True) + "\n")
+    sys.stdout.flush()
+
+
+def cmd_mint(a):
+    print(mint_token(a.server))
+    return 0
+
+
+def cmd_join(a):
+    if not HANDLE_RE.match(a.name):
+        raise CtError("bad handle")
+    home = home_for(a.name)
+    cfg = decode_token(a.token)
+    if a.server:
+        cfg["server"] = a.server.rstrip("/")
+    if a.bearer:
+        cfg["bearer"] = a.bearer
+    write_config(home, cfg)
+    if a.name == "ORCH":
+        n = Orch(a.name, home)
+        with n.store.txn():
+            pass
+        out({"joined": "ORCH", "home": home})
+    elif a.name == "OP":
+        n = Op(a.name, home)
+        with n.store.txn():
+            pass
+        out({"joined": "OP", "home": home})
+    else:
+        if not WORKER_RE.match(a.name):
+            raise CtError("bad worker handle")
+        w = Worker(a.name, home)
+        st = w.init_state()
+        out({"joined": a.name, "inst": st["inst"], "state": "JOINING",
+             "home": home})
+    return 0
+
+
+def cmd_next(a):
+    w = Worker(a.name)
+    code, d = w.next_order(a.timeout, a.resume_active, a.abandon_active)
+    if not d.get("_printed"):
+        out(d)
+    return code
+
+
+def cmd_done(a):
+    w = Worker(a.name)
+    ok = w.finish("RESULT", {"verdict": a.verdict, "link": a.link, "note": a.note})
+    out({"published": ok, "pending": not ok})
+    return 0 if ok else 1
+
+
+def cmd_error(a):
+    w = Worker(a.name)
+    ok = w.finish("ERROR", {"reason": a.reason})
+    out({"published": ok, "pending": not ok})
+    return 0 if ok else 1
+
+
+def cmd_flush(a):
+    w = Worker(a.name)
+    ok = w.flush_terminal() and w.flush()
+    out({"flushed": ok})
+    return 0 if ok else 1
+
+
+def cmd_run_worker(a):
+    w = Worker(a.name)
+    return w.run_worker(a.cmd)
+
+
+def cmd_say(a):
+    op = Op(a.name)
+    r = op.say(" ".join(a.text), a.retry_id, a.wait)
+    out(r)
+    return {"ORCH_CONFIRMED": 0, "RELAY_ACCEPTED": 10, "DELIVERY_UNKNOWN": 11,
+            "RELAY_REJECTED": 12}[r["state"]]
+
+
+def cmd_orch_next(a):
+    o = Orch("ORCH")
+    e = o.next_event(a.timeout)
+    if e is None:
+        out({"event": "NONE"})
+        return 2
+    out(e)
+    return 0
+
+
+def cmd_orch_order(a):
+    o = Orch("ORCH")
+    split = lambda s: [x for x in (s or "").split(",") if x]
+    oid = o.create_order(a.to, a.task, a.focus, a.id, split(a.after),
+                         split(a.unblock_on) or DEFAULT_UNBLOCK, a.retry_of)
+    out({"order": oid})
+    return 0
+
+
+def cmd_orch_reply(a):
+    Orch("ORCH").reply(a.re, " ".join(a.text), a.alert)
+    out({"replied": a.re})
+    return 0
+
+
+def cmd_orch_status(a):
+    st = Orch("ORCH").store.read()
+    out({"text": Orch.status_text(st), "workers": st["workers"],
+         "attempts": dict((k, {"state": STATE_NAMES[v["state"]],
+                               "outcome": v["outcome"], "worker": v["worker"]})
+                          for k, v in st["attempts"].items())})
+    return 0
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="ct", description="ChatTalk CT1 v1.0")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("mint")
+    s.add_argument("--server", default="https://ntfy.sh")
+    s.set_defaults(fn=cmd_mint)
+    s = sub.add_parser("join")
+    s.add_argument("--name", required=True)
+    s.add_argument("--token", required=True)
+    s.add_argument("--server")
+    s.add_argument("--bearer")
+    s.set_defaults(fn=cmd_join)
+    s = sub.add_parser("next")
+    s.add_argument("--name", required=True)
+    s.add_argument("--timeout", type=int, default=30)
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--resume-active", action="store_true")
+    g.add_argument("--abandon-active", action="store_true")
+    s.set_defaults(fn=cmd_next)
+    s = sub.add_parser("done")
+    s.add_argument("--name", required=True)
+    s.add_argument("--verdict", default="OK")
+    s.add_argument("--link")
+    s.add_argument("--note")
+    s.set_defaults(fn=cmd_done)
+    s = sub.add_parser("error")
+    s.add_argument("--name", required=True)
+    s.add_argument("--reason", default="error")
+    s.set_defaults(fn=cmd_error)
+    s = sub.add_parser("flush")
+    s.add_argument("--name", required=True)
+    s.set_defaults(fn=cmd_flush)
+    s = sub.add_parser("run-worker")
+    s.add_argument("--name", required=True)
+    s.add_argument("--cmd", required=True)
+    s.set_defaults(fn=cmd_run_worker)
+    s = sub.add_parser("say")
+    s.add_argument("--name", default="OP")
+    s.add_argument("--retry-id")
+    s.add_argument("--wait", type=int, default=20)
+    s.add_argument("text", nargs="*")
+    s.set_defaults(fn=cmd_say)
+    s = sub.add_parser("orch-next")
+    s.add_argument("--timeout", type=int, default=30)
+    s.set_defaults(fn=cmd_orch_next)
+    s = sub.add_parser("orch-order")
+    s.add_argument("--to", required=True)
+    s.add_argument("--task", required=True)
+    s.add_argument("--focus", default="")
+    s.add_argument("--id")
+    s.add_argument("--after")
+    s.add_argument("--unblock-on")
+    s.add_argument("--retry-of")
+    s.set_defaults(fn=cmd_orch_order)
+    s = sub.add_parser("orch-reply")
+    s.add_argument("--re", required=True)
+    s.add_argument("--alert", action="store_true")
+    s.add_argument("text", nargs="+")
+    s.set_defaults(fn=cmd_orch_reply)
+    s = sub.add_parser("orch-status")
+    s.set_defaults(fn=cmd_orch_status)
+    return p
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    try:
+        return args.fn(args)
+    except QuotaExhausted:
+        sys.stderr.write("QUOTA_EXHAUSTED\n")
+        return 75
+    except NoActive as e:
+        sys.stderr.write("%s: %s\n" % (e.code, e))
+        return 5
+    except CtError as e:
+        sys.stderr.write("%s: %s\n" % (e.code, e))
+        return 6
+
+
+if __name__ == "__main__":
+    sys.exit(main())

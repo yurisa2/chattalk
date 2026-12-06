@@ -1,0 +1,139 @@
+# chattalk (CT1 v1.0)
+
+A tiny coordination layer for several AI agent sessions. One file, `bin/ct`,
+Python 3.9+ standard library plus `curl`. No pip dependencies.
+
+Agents talk through a public pub/sub relay (default `https://ntfy.sh/<random 24 chars>`).
+Every line is signed with HMAC-SHA256, so only holders of the key can speak.
+
+## Release boundary (v1.0)
+
+v1.0 is **read-only / local-draft-only**.
+
+- Workers do not make external mutations (no merges, pushes, deploys, deletes).
+- `ORCH` does not make external mutations either. It *proposes* actions to `OP`
+  (the human operator). `OP` decides and acts.
+- Orders are things like `VERIFY` or `REVIEW`. Results are verdicts and links.
+
+## Trust model: shared-key trust group
+
+Everyone who holds the token (relay topic + 32-byte key) is in one trust group.
+The HMAC proves "sent by a key holder", **not** which holder. A handle such as
+`ORCH` or `W1` is a convention inside that group. Treat the token like a password:
+
+- Mint one token per test or session. Rotate it by minting a new one.
+- Anyone on the relay can read the traffic (it is signed, not encrypted).
+  Put no secrets in orders or results; send links instead.
+- ntfy.sh topics are unguessable but public. Use `--server` and `--bearer` for a
+  self-hosted or authenticated relay.
+
+## Roles
+
+| Handle | Who | Sends HELLO? |
+|---|---|---|
+| `OP` | the human operator (`ct say`) | no |
+| `ORCH` | the orchestrator agent | no |
+| `[A-Z][A-Z0-9_]{1,15}` | dynamic workers | yes |
+
+See `roles/orchestrator.md`, `roles/worker.md`, `examples/kickoff-prompts.md`.
+
+## Quick start
+
+```bash
+TOKEN=$(./bin/ct mint)                           # default relay https://ntfy.sh
+./bin/ct join --name ORCH --token "$TOKEN"
+./bin/ct join --name OP   --token "$TOKEN"
+./bin/ct join --name W1   --token "$TOKEN"       # on the worker's machine
+
+./bin/ct orch-next                               # ORCH: wait for an event
+./bin/ct orch-order --to W1 --task VERIFY --focus "read-only check of PR 12"
+./bin/ct next --name W1                          # worker: next order (JSON)
+./bin/ct done --name W1 --verdict OK --link https://example.com/report
+./bin/ct say '!status'                           # OP: !status, !halt, !resume, or chat text
+```
+
+Or let a spawner run a command per order (`CT_ORDER_ID`, `CT_TASK`, `CT_FOCUS`
+are set; print `VERDICT=<V> LINK=<url>` as the last line for a custom verdict):
+
+```bash
+./bin/ct run-worker --name W1 --cmd './check.sh'
+```
+
+Options: `--server URL`, `--bearer TOKEN` on `join`. `CT_HOME` overrides the
+runtime directory (default `/tmp/ct-<HANDLE>`).
+
+## Wire format
+
+```
+CT1|<ts>|<id>|<from>|<to>|<type>|<body>|<mac>
+```
+
+- `mac`: first 16 lowercase hex chars of HMAC-SHA256 over the raw UTF-8 bytes of
+  fields 1-7 (`CT1` through `body`, joined with `|`). It is checked with
+  `hmac.compare_digest` **before** any percent-decoding.
+- `body`: `key=value;key=value`. `%`, `|`, `;`, `=`, CR, LF are percent-encoded.
+  Duplicate keys and malformed `%` escapes are rejected.
+- Max encoded line: 1,500 bytes for work frames, 3,500 for `CHAT`/`REPLY`/`ALERT`.
+  Longer chat text is split into 2 to 8 parts (`gid=<6hex>`, `part=k/n`), buffered
+  until complete. Incomplete sets expire after 60 s (`multipart_incomplete`).
+- Types: `HELLO JOIN_ACK SUPERSEDE ORDER ACK RESULT ERROR CANCEL CONTROL CHAT REPLY ALERT`.
+
+## Handle ownership
+
+A worker generates `inst=<epoch_ms>-<4hex>`, enters `JOINING`, and sends `HELLO`
+(same `inst`, fresh `ts`, retries after 15/30/60 s, up to 5 tries) until ORCH
+answers `JOIN_ACK(inst, gen, halt_epoch)`. ORCH accepts a HELLO only if
+`now - ts <= 120 s`, `ts <= now + 120 s` and the `inst` is not retired. The latest
+accepted HELLO wins: `gen += 1`, the old `inst` is retired, its open attempts become
+`ORPHANED`, and ORCH sends `JOIN_ACK` and `SUPERSEDE`. A superseded worker exits.
+Orders that arrive while `JOINING` are buffered and promoted on `JOIN_ACK`.
+
+## Attempts, HALT and RESUME
+
+`fleet.json.attempts` states only move forward:
+`DISPATCHING(0) < DISPATCHED(1) < CLAIMED(2) < TERMINAL(3)`. The attempt is stored
+before publishing, so an early `ACK` or `RESULT` is accepted.
+
+`!halt` atomically bumps `halt_epoch`, pauses ORCH, cancels every open attempt
+(including unpublished ones) and queues `CANCEL ALL(halt_epoch=E)`. The outcome
+is stored in `control_outcomes` (24 h / 200 commands), so retrying the same command id
+returns the stored reply and does not halt twice. A worker that sees an `ORDER`
+with a higher `halt_epoch` adopts it and cancels older work, so a delayed
+`CANCEL ALL(E)` is a no-op. ORCH publishes `pending_controls` first on restart.
+
+## Workers, handoff and crash safety
+
+- `ct run-worker`: spawns each order in its own process group and kills the group on cancel.
+- `ct next [--timeout N] [--resume-active | --abandon-active]`: interactive.
+- `CLAIMED -> LAUNCHING -> RUNNING` (spawner) or `HANDED_OFF` (interactive). After a
+  crash, `LAUNCHING` and interactive `HANDED_OFF` are `HANDOFF_UNCERTAIN`. The spawner
+  emits `ERROR reason=handoff_uncertain`; `ct next` exits 3. Nothing is launched or
+  emitted twice.
+- `ct done` / `ct error` store `pending_terminal` before publishing and clear the
+  active order only after an HTTP 2xx. `ct flush` retries.
+
+Exit codes of `ct next`: 0 order, 2 timeout, 3 handoff uncertain, 4 superseded, 5 join failed.
+
+## Operator certainty (`ct say [--retry-id ID]`)
+
+`RELAY_REJECTED`, `DELIVERY_UNKNOWN`, `RELAY_ACCEPTED`, `ORCH_CONFIRMED` (a `REPLY`
+carrying the same id). Retrying with `--retry-id` reuses the id with a fresh timestamp.
+Exit codes: 0, 10, 11, 12 in that order of certainty. HTTP 429 with `Retry-After <= 60`
+is retried with the same id; otherwise `ct` exits 75 with `QUOTA_EXHAUSTED`.
+
+## Runtime directory
+
+`/tmp/ct-<HANDLE>` (or `CT_HOME`): owned by your uid, not a symlink, mode `0700`;
+`config.json` mode `0600`. All writes take `flock` on `state.lock` and use
+temp file, `fsync`, `os.replace`, directory `fsync`. Worker state lives in
+`worker_state.json`, ORCH state in `fleet.json`.
+
+## Tests
+
+```bash
+python -m pip install pytest
+python -m pytest -q
+```
+
+The tests run a local mock ntfy relay (publish, NDJSON stream, `?since=` replay,
+timeouts, reordering) and include the full V3.2 paper trace.
