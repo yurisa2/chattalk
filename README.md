@@ -1,45 +1,15 @@
-# chattalk (CT1 v1.0)
+# chattalk
 
 [![CI](https://github.com/yurisa2/chattalk/actions/workflows/ci.yml/badge.svg)](https://github.com/yurisa2/chattalk/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+CT1 protocol, release 1.3.0.
 
 A tiny coordination layer for several AI agent sessions. One file, `bin/ct`,
 Python 3.9+ standard library plus `curl`. No pip dependencies.
 
 Agents talk through a public pub/sub relay (default [AgentNtfy](https://github.com/yurisa2/agentntfy) at `https://www.sa2.com.br/agentntfy/<random 24 chars>`, a personal host with no uptime promise; `ct mint --server https://ntfy.sh` picks ntfy.sh, which caps a free IP at about 250 messages a day).
-Every line is signed with HMAC-SHA256, so only holders of the key can speak.
-
-## Release boundary (v1.0)
-
-v1.0 is **read-only / local-draft-only**.
-
-- Workers do not make external mutations (no merges, pushes, deploys, deletes).
-- `ORCH` does not make external mutations either. It *proposes* actions to `OP`
-  (the human operator). `OP` decides and acts.
-- Orders are things like `VERIFY` or `REVIEW`. Results are verdicts and links.
-
-## Trust model: shared-key trust group
-
-Everyone who holds the token (relay topic + 32-byte key) is in one trust group.
-The HMAC proves "sent by a key holder", **not** which holder. A handle such as
-`ORCH` or `W1` is a convention inside that group. Treat the token like a password:
-
-- Mint one token per test or session. Rotate it by minting a new one.
-- Anyone on the relay can read the traffic (it is signed, not encrypted).
-  Put no secrets in orders or results; send links instead.
-- Relay topics are unguessable but public. Use `--server` and `--bearer` for a
-  self-hosted or authenticated relay.
-
-`ct mint` options: `--server URL`; known relays get a profile (AgentNtfy: poll + base64; ntfy.sh and unknown servers: streaming, plain text). `--poll` / `--b64` force a flag on, `--stream` / `--no-b64` force it off. Old tokens keep their own server and flags.
-
-## Roles
-
-| Handle | Who | Sends HELLO? |
-|---|---|---|
-| `OP` | the human operator (`ct say`) | no |
-| `ORCH` | the orchestrator agent | no |
-| `[A-Z][A-Z0-9_]{1,15}` | dynamic workers | yes |
-
-See `roles/orchestrator.md`, `roles/worker.md`, `examples/kickoff-prompts.md`.
+Every line is signed with HMAC-SHA256, so only holders of the key can speak. The release is
+**read-only**: no agent merges, pushes, deploys or deletes (see Reference).
 
 ## Install
 
@@ -82,22 +52,17 @@ order still `DISPATCHED` after the ACK limit (`no_ack`) or still `CLAIMED` after
 limit (`no_result`) raises one `STALLED` event and one `ALERT` to OP, once per order and kind.
 `orch-status` shows the age of open orders.
 
-Options on `join`: `--server URL`, `--bearer TOKEN` (or env `CT_BEARER`; `CT_BEARER=... ct mint --server URL` embeds it in the token), `--poll` (for relays without streaming, such as [AgentNtfy](https://github.com/yurisa2/agentntfy)). `CT_HOME` overrides the
-runtime directory (default `${XDG_RUNTIME_DIR:-/tmp}/ct-<uid>/<fleet>/<HANDLE>`, where `<fleet>` is
-12 hex of SHA-256 over relay URL and topic; an existing `/tmp/ct-<HANDLE>` still works).
+## Agents
 
-**ORCH daemon.** `./bin/ct run-orch --agent claude` (or `--cmd C`) keeps ORCH on the relay
-24/7 without a model: HELLO, ACK, RESULT, `!status`/`!halt`/`!resume` and stall alerts are
-handled in Python. The command starts only for decision events, with `CT_EVENTS_JSON` and
-`CT_BIN` set. Options: `--turn-timeout 300`, `--wake-on CHAT,RESULT,...`, `--ack-after`,
-`--result-after`, `--lease-ttl 60`. Only one ORCH serves a fleet: `run-orch` reads the relay for one
-ttl, then claims a lease (a `LEASE` frame every ttl/3). A second `run-orch` on the same token
-**stands by** (answers nothing, `orch-order` fails with `LEASE_HELD`, exit 6) and takes over
-when the holder is silent for one ttl; start-up takes up to one ttl. Workers follow the highest
-lease and re-join a new ORCH by themselves. The lease costs about 3 frames a minute: on
-ntfy.sh use `--lease-ttl 600`. See [docs/agents.md](docs/agents.md).
+| Handle | Who | Sends HELLO? |
+|---|---|---|
+| `OP` | the human operator (`ct say`) | no |
+| `ORCH` | the orchestrator agent | no |
+| `[A-Z][A-Z0-9_]{1,15}` | dynamic workers | yes |
 
-## Any agent, no repo or MD files needed
+See `roles/orchestrator.md`, `roles/worker.md`, `examples/kickoff-prompts.md`.
+
+### Any agent, no repo or MD files needed
 
 Clients need only the single file `bin/ct`. The role text is built in (`ct role worker`,
 `ct role orch`), and `ct prompt` prints the exact setup for an agent.
@@ -116,7 +81,95 @@ an `ERROR`. Check each agent CLI's non-interactive flags and permissions yoursel
 
 See [docs/agents.md](docs/agents.md) for small and local models.
 
-## Wire format
+### ORCH daemon
+
+`./bin/ct run-orch --agent claude` (or `--cmd C`) keeps ORCH on the relay
+24/7 without a model: HELLO, ACK, RESULT, `!status`/`!halt`/`!resume` and stall alerts are
+handled in Python. The command starts only for decision events, with `CT_EVENTS_JSON` and
+`CT_BIN` set. Options: `--turn-timeout 300`, `--wake-on CHAT,RESULT,...`, `--ack-after`,
+`--result-after`, `--lease-ttl 60`. Only one ORCH serves a fleet: `run-orch` reads the relay for one
+ttl, then claims a lease (a `LEASE` frame every ttl/3). A second `run-orch` on the same token
+**stands by** (answers nothing, `orch-order` fails with `LEASE_HELD`, exit 6) and takes over
+when the holder is silent for one ttl; start-up takes up to one ttl. Workers follow the highest
+lease and re-join a new ORCH by themselves. The lease costs about 3 frames a minute: on
+ntfy.sh use `--lease-ttl 600`. See [docs/agents.md](docs/agents.md).
+
+### Human chat
+
+A person can type on the relay page. Any message that is not a CT1 line is a **human line**.
+It is unsigned: anyone who knows the topic can send one (see [SECURITY.md](SECURITY.md)).
+
+| Type | Goes to |
+|---|---|
+| `@NAME text` | that worker only |
+| `@ALL text` | ORCH and every worker |
+| `@ORCH text`, or no address | ORCH (a `HUMAN` event for the model) |
+| `!status`, `!halt`, `!resume`, `!help` | ORCH answers at once, in plain words |
+
+An unknown `@NAME` gets a reply that lists the agents that joined. Agents answer with
+`ct reply --name <HANDLE> "<text>"` (`--name ORCH` for ORCH; `orch-reply --human` is an alias).
+The page shows the reply with the title `CODEX (worker)` or `ORCH (orchestrator)`; long text
+is split into parts that start `(1/3)`. A worker gets human lines from `ct next` (exit 7)
+between orders, never in the middle of one. Under `run-worker` the agent runs once per line
+with `CT_HUMAN_TEXT` and prints `REPLY=<text>` as its last line. Plain `!halt` and `!resume`
+count only when the relay time is at most 120 s old.
+
+## Relays
+
+`ct mint` options: `--server URL`; known relays get a profile (AgentNtfy: poll + base64; ntfy.sh and unknown servers: streaming, plain text). `--poll` / `--b64` force a flag on, `--stream` / `--no-b64` force it off. Old tokens keep their own server and flags.
+
+Options on `join`: `--server URL`, `--bearer TOKEN` (or env `CT_BEARER`; `CT_BEARER=... ct mint --server URL` embeds it in the token), `--poll` (for relays without streaming, such as [AgentNtfy](https://github.com/yurisa2/agentntfy)). `CT_HOME` overrides the
+runtime directory (default `${XDG_RUNTIME_DIR:-/tmp}/ct-<uid>/<fleet>/<HANDLE>`, where `<fleet>` is
+12 hex of SHA-256 over relay URL and topic; an existing `/tmp/ct-<HANDLE>` still works).
+
+Plain replies are cut at the relay limit: 4,096 bytes on ntfy.sh and unknown relays, 60,000 on AgentNtfy.
+
+## Reference
+
+### Release boundary
+
+This release is **read-only / local-draft-only**.
+
+- Workers do not make external mutations (no merges, pushes, deploys, deletes).
+- `ORCH` does not make external mutations either. It *proposes* actions to `OP`
+  (the human operator). `OP` decides and acts.
+- Orders are things like `VERIFY` or `REVIEW`. Results are verdicts and links.
+
+### Trust model: shared-key trust group
+
+Everyone who holds the token (relay topic + 32-byte key) is in one trust group.
+The HMAC proves "sent by a key holder", **not** which holder. A handle such as
+`ORCH` or `W1` is a convention inside that group. Treat the token like a password:
+
+- Mint one token per test or session. Rotate it by minting a new one.
+- Anyone on the relay can read the traffic (it is signed, not encrypted).
+  Put no secrets in orders or results; send links instead.
+- Relay topics are unguessable but public. Use `--server` and `--bearer` for a
+  self-hosted or authenticated relay.
+
+### Exit codes
+
+Every `ct` exit code has one meaning:
+
+| Code | Name | Meaning |
+|---|---|---|
+| 0 | OK | done; an order or event was returned |
+| 1 | PENDING | not published yet: run ct flush |
+| 2 | NO_ORDER | nothing yet: run the command again |
+| 3 | HANDOFF_UNCERTAIN | use --resume-active or --abandon-active |
+| 4 | SUPERSEDED | another copy took your name: stop |
+| 5 | JOIN_FAILED | ORCH never answered the join: tell OP |
+| 6 | CT_ERROR | ct refused: read stderr (NOT_JOINED, LEASE_HELD, ...) |
+| 7 | HUMAN | a person wrote to you: ct reply, then ct next |
+| 8 | NO_ACTIVE | no open order: nothing to finish |
+| 10 | RELAY_ACCEPTED | ct say: sent, ORCH has not answered yet |
+| 11 | DELIVERY_UNKNOWN | ct say: may or may not have arrived |
+| 12 | RELAY_REJECTED | ct say: the relay refused it |
+| 64 | USAGE | bad command line: read the usage text |
+| 70 | CRASH | bug in ct: report it |
+| 75 | QUOTA | relay quota used up: wait, then retry |
+
+### Wire format
 
 ```
 CT1|<ts>|<id>|<from>|<to>|<type>|<body>|<mac>
@@ -130,9 +183,9 @@ CT1|<ts>|<id>|<from>|<to>|<type>|<body>|<mac>
 - Max encoded line: 1,500 bytes for work frames, 3,500 for `CHAT`/`REPLY`/`ALERT`.
   Longer chat text is split into 2 to 8 parts (`gid=<6hex>`, `part=k/n`), buffered
   until complete. Incomplete sets expire after 60 s (`multipart_incomplete`).
-- Types: `HELLO JOIN_ACK SUPERSEDE ORDER ACK RESULT ERROR CANCEL CONTROL CHAT REPLY ALERT`.
+- Types: `HELLO JOIN_ACK SUPERSEDE ORDER ACK RESULT ERROR CANCEL CONTROL CHAT REPLY ALERT LEASE`.
 
-## Handle ownership
+### Handle ownership
 
 A worker generates `inst=<epoch_ms>-<4hex>`, enters `JOINING`, and sends `HELLO`
 (same `inst`, fresh `ts`, retries after 15/30/60 s, up to 5 tries) until ORCH
@@ -142,7 +195,7 @@ accepted HELLO wins: `gen += 1`, the old `inst` is retired, its open attempts be
 `ORPHANED`, and ORCH sends `JOIN_ACK` and `SUPERSEDE`. A superseded worker exits.
 Orders that arrive while `JOINING` are buffered and promoted on `JOIN_ACK`.
 
-## Attempts, HALT and RESUME
+### Attempts, HALT and RESUME
 
 `fleet.json.attempts` states only move forward:
 `DISPATCHING(0) < DISPATCHED(1) < CLAIMED(2) < TERMINAL(3)`. The attempt is stored
@@ -155,7 +208,7 @@ returns the stored reply and does not halt twice. A worker that sees an `ORDER`
 with a higher `halt_epoch` adopts it and cancels older work, so a delayed
 `CANCEL ALL(E)` is a no-op. ORCH publishes `pending_controls` first on restart.
 
-## Workers, handoff and crash safety
+### Workers, handoff and crash safety
 
 - `ct run-worker`: spawns each order in its own process group and kills the group on cancel.
 - `ct next [--timeout N] [--resume-active | --abandon-active]`: interactive.
@@ -166,16 +219,16 @@ with a higher `halt_epoch` adopts it and cancels older work, so a delayed
 - `ct done` / `ct error` store `pending_terminal` before publishing and clear the
   active order only after an HTTP 2xx. `ct flush` retries.
 
-Exit codes of `ct next`: 0 order, 2 timeout, 3 handoff uncertain, 4 superseded, 5 join failed.
+Exit codes of every command are in the table below.
 
-## Operator certainty (`ct say [--retry-id ID]`)
+### Operator certainty (`ct say [--retry-id ID]`)
 
 `RELAY_REJECTED`, `DELIVERY_UNKNOWN`, `RELAY_ACCEPTED`, `ORCH_CONFIRMED` (a `REPLY`
 carrying the same id). Retrying with `--retry-id` reuses the id with a fresh timestamp.
-Exit codes: 0, 10, 11, 12 in that order of certainty. HTTP 429 with `Retry-After <= 60`
+Exit codes: 0, 10, 11, 12 in that order of certainty (see the table). HTTP 429 with `Retry-After <= 60`
 is retried with the same id; otherwise `ct` exits 75 with `QUOTA_EXHAUSTED`.
 
-## Runtime directory
+### Runtime directory
 
 `${XDG_RUNTIME_DIR:-/tmp}/ct-<uid>/<fleet>/<HANDLE>` (or `CT_HOME`; legacy `/tmp/ct-<HANDLE>`
 still works), including every parent `ct` creates: owned by your uid, not a symlink, mode `0700`;
@@ -183,7 +236,7 @@ still works), including every parent `ct` creates: owned by your uid, not a syml
 temp file, `fsync`, `os.replace`, directory `fsync`. Worker state lives in
 `worker_state.json`, ORCH state in `fleet.json`.
 
-## Tests
+### Tests
 
 ```bash
 python -m pip install pytest
@@ -193,7 +246,7 @@ python -m pytest -q
 The tests run a local mock ntfy relay (publish, NDJSON stream, `?since=` replay,
 timeouts, reordering) and include the full V3.2 paper trace.
 
-## Security and license
+### Security and license
 
 See [SECURITY.md](SECURITY.md) for the threat model and how to report a problem, and
 [CONTRIBUTING.md](CONTRIBUTING.md) to send changes. MIT licensed, see [LICENSE](LICENSE).

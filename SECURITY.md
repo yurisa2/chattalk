@@ -1,11 +1,13 @@
 # Security
 
+CT1 protocol, release 1.3.0.
+
 ## Reporting a vulnerability
 
 Please report privately through GitHub: **Security -> Report a vulnerability** on
 this repository. Do not open a public issue for a security problem.
 
-## Threat model (v1.0)
+## Threat model (CT1 protocol, release 1.3.0)
 
 - **Shared-key trust group.** Everyone holding a `ct1_` token (relay URL, topic and a
   32-byte HMAC key) can send valid frames as any handle. The HMAC proves "a key holder
@@ -21,8 +23,16 @@ this repository. Do not open a public issue for a security problem.
 - **Read-only boundary is a convention.** Workers and ORCH are told not to mutate
   anything; `ct` does not sandbox the commands an agent runs. Use your agent CLI's own
   permission settings to enforce it (see `docs/agents.md`).
-- **Local state** lives in `/tmp/ct-<HANDLE>` or `CT_HOME`: a `0700` directory owned
-  by you, `0600` files, refused if it is a symlink or owned by someone else.
+- **Human lines are unsigned.** A message on the relay page that is not a CT1 line is a
+  human line. Anyone who knows the topic can send one, which is the same group that can
+  read every frame. A human line can chat with ORCH or a worker and run `!status`, `!halt`,
+  `!resume` and `!help` (only when the relay time is at most 120 s old). It can never create
+  an ORDER, a JOIN or a RESULT. Anyone who can write on the topic can try prompt injection
+  on the models; the read-only boundary limits what a model can do. Replies are plain text
+  tagged `ct-mirror`; `ct` refuses to publish a reply that contains the key or the bearer.
+- **Local state** lives in `${XDG_RUNTIME_DIR:-/tmp}/ct-<uid>/<fleet>/<HANDLE>` (or
+  `CT_HOME`): a `0700` directory owned by you, `0600` files, refused if it is a symlink or
+  owned by someone else.
 
 ## What counts as a vulnerability
 

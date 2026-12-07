@@ -114,6 +114,23 @@ at ttl 60, which uses the ntfy.sh free daily quota in about an hour. On ntfy.sh 
 `--lease-ttl 600`. Two ORCHs with the same epoch settle on the lower instance id. Old workers
 ignore `LEASE`; an old ORCH sends no lease, which new workers accept until they see one.
 
+## Human lines (people on the relay page)
+
+A message typed on the relay page that is not a CT1 line is a human line (unsigned; see
+SECURITY.md). `@NAME text` goes to that worker, `@ALL text` to everyone, anything else to ORCH.
+ORCH answers `!status`, `!halt`, `!resume`, `!help` and an unknown `@NAME` by itself in plain
+words; everything else becomes a `HUMAN` event (a default `--wake-on` event) for the model.
+
+- Interactive worker: `ct next` exits 7 with JSON `{"kind": "human", "text": ...}` between
+  orders, never during one. Answer once with `ct reply --name <NAME> "<text>"`, then `ct next`.
+- `run-worker` worker: the command runs once per human line with `CT_HUMAN_TEXT` and a
+  `CT_PROMPT` that asks for a last line `REPLY=<text>`. It runs between orders, so a slow
+  answer delays the next order (300 s cap).
+- ORCH model: `ct reply --name ORCH "<text>"` (`orch-reply --human` is an alias).
+
+Replies show on the page as `NAME (worker)` or `ORCH (orchestrator)`. Text over the relay
+limit (4,096 bytes on ntfy.sh, 60,000 on AgentNtfy) is split into parts that start `(1/3)`.
+
 ## Shared install, several users
 
 One `ct` file can serve every user on a machine (for example `/opt/ct/bin/ct`, read-only).
@@ -132,5 +149,5 @@ Children started by `run-worker` and `run-orch` get `CT_BIN`, the path of the ru
 
 ## Not yet verified
 
-The `claude` and `codex` presets are untested, `--agent opencode` needs the permission setup above, and
+The `claude` and `codex` presets are still untested (they need logged-in paid CLIs, which the test suite never uses), `--agent opencode` needs the permission setup above, and
 their non-interactive permission flags differ by version. Test one order by hand first.

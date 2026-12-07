@@ -9,6 +9,8 @@ from urllib.parse import parse_qs, urlparse
 class MockRelay(object):
     def __init__(self, hold=0.3, hang=3.0):
         self.msgs = []            # (seq, id, text)
+        self.meta = {}            # seq -> {"title", "tags", "time"} of a posted line
+        self.post_headers = []    # (Title, Tags) of every POST, for tests
         self.faults = []          # consumed by publishes, first match wins
         self.hide = None          # predicate(text) -> True hides from streams
         self.reverse = False      # simulate out-of-order delivery of a batch
@@ -24,6 +26,8 @@ class MockRelay(object):
             def do_POST(self):
                 n = int(self.headers.get("Content-Length", 0))
                 text = self.rfile.read(n).decode("utf-8")
+                relay.post_headers.append((self.headers.get("Title"),
+                                           self.headers.get("Tags")))
                 fault = relay._take_fault(text)
                 if fault:
                     k = fault["kind"]
@@ -52,7 +56,7 @@ class MockRelay(object):
                     if k == "drop_timeout":   # not stored, client never hears
                         time.sleep(relay.hang)
                         return
-                relay._store(text)
+                relay._store(text, self.headers.get("Title"), self.headers.get("Tags"))
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
@@ -75,8 +79,9 @@ class MockRelay(object):
                         if relay.reverse:
                             batch = list(reversed(batch))
                         for seq, mid, text in batch:
-                            self._emit({"id": mid, "event": "message",
-                                        "message": text})
+                            ev = {"id": mid, "event": "message", "message": text}
+                            ev.update(relay.meta.get(seq, {}))
+                            self._emit(ev)
                             sent = max(sent, seq)
                         if poll or time.time() >= end:
                             break
@@ -100,10 +105,16 @@ class MockRelay(object):
                     return self.faults.pop(i)
         return None
 
-    def _store(self, text):
+    def _store(self, text, title=None, tags=None, when=None):
         with self.lock:
             seq = len(self.msgs) + 1
             self.msgs.append((seq, "m%06d" % seq, text))
+            m = {"time": int(time.time() if when is None else when)}
+            if title:
+                m["title"] = title
+            if tags:
+                m["tags"] = [x.strip() for x in tags.split(",")]
+            self.meta[seq] = m
 
     def _seq_of(self, since):
         if since in ("all", "", None):
@@ -120,8 +131,17 @@ class MockRelay(object):
         return out
 
     # ---- test helpers
+    def post_human(self, text, title=None, tags=None, when=None):
+        """A person typing on the relay page: plain text, no signature."""
+        self._store(text, title, tags, when)
+
+    def plain(self):
+        """(text, title, tags) of every line that is not a CT1 frame."""
+        return [(m[2], self.meta[m[0]].get("title"), self.meta[m[0]].get("tags"))
+                for m in self.msgs if not m[2].startswith("CT1|")]
+
     def lines(self, typ=None):
-        res = [m[2] for m in self.msgs]
+        res = [m[2] for m in self.msgs if m[2].startswith("CT1|")]
         if typ:
             res = [x for x in res if x.split("|")[5] == typ]
         return res
