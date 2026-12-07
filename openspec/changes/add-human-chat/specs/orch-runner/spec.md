@@ -2,7 +2,7 @@
 
 ### Requirement: Human wake
 `HUMAN` SHALL be in the default `wake_on` list of `ct run-orch`, and the turn prompt SHALL tell
-the model to answer with `ct orch-reply --human`. A patrol-driven ORCH SHALL get `HUMAN` events
+the model to answer with `ct reply --name ORCH`. A patrol-driven ORCH SHALL get `HUMAN` events
 from `ct orch-next` like other events.
 
 #### Scenario: Question to a daemon ORCH
