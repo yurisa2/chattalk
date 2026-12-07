@@ -32,6 +32,8 @@ CHAT_MAX = 3500
 CHAT_TYPES = ("CHAT", "REPLY", "ALERT")
 TYPES = frozenset("HELLO JOIN_ACK SUPERSEDE ORDER ACK RESULT ERROR CANCEL "
                   "CONTROL CHAT REPLY ALERT".split())
+# ntfy.sh allows ~60 requests per 5 min per IP: keep each stream open a long time
+STREAM_CHUNK = 25
 HELLO_SKEW = 120
 MP_EXPIRY = 60
 HELLO_BACKOFF = (15, 30, 60, 60, 60)
@@ -790,7 +792,7 @@ class Worker(Node):
                 return 0, self.handoff(o)
             if time.time() >= deadline:
                 return 2, {"state": "NO_ORDER"}
-            self.poll(min(5, max(1, int(deadline - time.time()))),
+            self.poll(min(STREAM_CHUNK, max(1, int(deadline - time.time()))),
                       until=lambda: self.can_claim(self.store.read()))
 
     def order_out(self, st, o):
@@ -842,7 +844,7 @@ class Worker(Node):
                 self.launch(cmd)
             if max_loops is not None and loops >= max_loops:
                 return 0
-            self.poll(2, until=lambda: self.proc is not None
+            self.poll(STREAM_CHUNK, until=lambda: self.proc is not None
                       and self.proc.poll() is not None)
 
     def reap(self, kill=False):
@@ -1245,7 +1247,7 @@ class Orch(Node):
                     return st["events"].pop(0)
             if time.time() >= deadline:
                 return None
-            self.poll(min(5, max(1, int(deadline - time.time()))),
+            self.poll(min(STREAM_CHUNK, max(1, int(deadline - time.time()))),
                       until=lambda: bool(self.store.read()["events"]))
             self.flush()
 
@@ -1316,7 +1318,7 @@ class Op(Node):
             end = time.time() + wait
             while time.time() < end and \
                     self.store.read()["says"][hid]["state"] != "ORCH_CONFIRMED":
-                self.poll(min(5, max(1, int(end - time.time()))), until=lambda:
+                self.poll(min(STREAM_CHUNK, max(1, int(end - time.time()))), until=lambda:
                           self.store.read()["says"][hid]["state"] == "ORCH_CONFIRMED")
         s = self.store.read()["says"][hid]
         return {"id": hid, "state": s["state"], "reply": s.get("reply")}
