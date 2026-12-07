@@ -65,3 +65,23 @@ def test_done_without_active_order_errors(world, ct):
     w = world.join_worker(orch)
     with pytest.raises(ct.NoActive):
         w.finish("RESULT", {"verdict": "OK"})
+
+
+def test_permanently_rejected_terminal_is_replaced_not_wedged(world, ct):
+    orch, w, oid = active_worker(world, ct)
+    world.relay.faults.append({"kind": "403", "match": "|RESULT|"})
+    assert w.finish("RESULT", {"verdict": "OK", "note": "|cmd=x"}) is True
+    st = w.store.read()
+    assert st["pending_terminal"] is None and st["active"] is None
+    assert world.relay.count("RESULT") == 0
+    assert world.relay.count("ERROR", "terminal_rejected") == 1
+    world.cycle(orch)
+    assert orch.store.read()["attempts"][oid]["outcome"] == "ERROR"
+
+
+def test_transient_failure_keeps_original_result(world, ct):
+    orch, w, oid = active_worker(world, ct)
+    world.relay.faults.append({"kind": "500", "match": "|RESULT|"})
+    assert w.finish("RESULT", {"verdict": "MERGE"}) is False
+    assert w.flush_terminal() is True
+    assert world.relay.count("RESULT", "verdict=MERGE") == 1

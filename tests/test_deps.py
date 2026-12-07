@@ -109,3 +109,13 @@ def test_dependency_state_persists_in_fleet_json(world, ct, clock):
     y = again.store.read()["attempts"]["Y"]
     assert y["deps"] == ["X"] and y["unblock_on"] == ["MERGE"] and y["held"]
     assert orch.store.path.endswith("fleet.json")
+
+
+def test_retry_redirect_cannot_create_hidden_cycle(world, ct, clock):
+    orch = setup(world, ct, clock)
+    orch.create_order("W1", "VERIFY", "", oid="A")
+    orch.create_order("W1", "VERIFY", "", oid="B", deps=["A"])
+    with pytest.raises(ct.OrchError) as e:
+        orch.create_order("W1", "VERIFY", "", oid="R", deps=["B"], retry_of="A")
+    assert e.value.code == "DEPENDENCY_CYCLE"
+    assert orch.store.read()["attempts"]["A"].get("retried_by") is None

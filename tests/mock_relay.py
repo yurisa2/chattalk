@@ -27,8 +27,8 @@ class MockRelay(object):
                 fault = relay._take_fault(text)
                 if fault:
                     k = fault["kind"]
-                    if k == "500":
-                        self.send_response(500)
+                    if k in ("500", "403", "400"):
+                        self.send_response(int(k))
                         self.end_headers()
                         return
                     if k == "429":

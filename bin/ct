@@ -440,7 +440,9 @@ class Transport(object):
                     _sleep(retry_after)
                     continue
                 raise QuotaExhausted("QUOTA_EXHAUSTED")
-            raise PublishRejected("http %d" % code)
+            e = PublishRejected("http %d" % code)
+            e.http = code
+            raise e
 
     def _post(self, line):
         cmd = ["curl", "-sS", "--max-time", str(self.pub_timeout), "-X", "POST",
@@ -742,6 +744,11 @@ class Worker(Node):
                 raise NoActive("no active order")
             oid = a["order"]["oid"]
             pt = st["pending_terminal"]
+            if pt and pt["order_id"] == oid and pt.get("rejected"):
+                # the relay refused this frame for good: replace it with a
+                # minimal ERROR that carries no free text
+                typ, fields = "ERROR", {"reason": "terminal_rejected"}
+                pt = None
             if not pt or pt["order_id"] != oid:
                 body = {"oid": oid, "inst": st["inst"], "gen": st["gen"]}
                 body.update(fields)
@@ -758,7 +765,16 @@ class Worker(Node):
             return True
         try:
             self.t.publish(pt["wire_frame"])
-        except (PublishRejected, PublishUnknown):
+        except PublishRejected as e:
+            if 400 <= getattr(e, "http", 0) < 500:
+                with self.store.txn() as s:
+                    cur = s["pending_terminal"]
+                    if cur and cur["frame_id"] == pt["frame_id"]:
+                        cur["rejected"] = True
+                if "terminal_rejected" not in pt["wire_frame"]:
+                    return self.finish("ERROR", {})   # swap in a minimal ERROR
+            return False
+        except PublishUnknown:
             return False
         with self.store.txn() as s:          # best-effort post-2xx bookkeeping
             cur = s["pending_terminal"]
@@ -1026,9 +1042,11 @@ class Orch(Node):
                                        blocked_by="unknown_worker")
                     changed = True
 
-    def would_cycle(self, st, new_id_, deps):
+    def would_cycle(self, st, new_id_, deps, retry_of=None):
         graph = dict((k, list(v.get("deps", []))) for k, v in st["attempts"].items())
         graph[new_id_] = list(deps)
+        if retry_of:                 # dependents of retry_of now wait on new_id_
+            graph.setdefault(retry_of, []).append(new_id_)
         seen, stack = set(), list(deps)
         while stack:
             n = stack.pop()
@@ -1054,7 +1072,7 @@ class Orch(Node):
                 raise OrchError("unknown worker %s" % to, "UNKNOWN_WORKER")
             if not re.match(r"^[A-Z][A-Z0-9_]{0,31}$", task):
                 raise OrchError("bad task", "BAD_TASK")
-            if self.would_cycle(st, oid, deps):
+            if self.would_cycle(st, oid, deps, retry_of):
                 raise OrchError("dependency cycle", "DEPENDENCY_CYCLE")
             if retry_of:
                 orig = st["attempts"].get(retry_of)
