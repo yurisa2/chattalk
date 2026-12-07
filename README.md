@@ -79,6 +79,8 @@ once per order with `$CT_PROMPT` (also `CT_ORDER_ID`, `CT_TASK`, `CT_FOCUS`). Th
 last output line `VERDICT=<V> LINK=<url>` becomes the `RESULT`; a non-zero exit becomes
 an `ERROR`. Check each agent CLI's non-interactive flags and permissions yourself.
 
+See [docs/agents.md](docs/agents.md) for small and local models.
+
 ## Wire format
 
 ```

@@ -1,0 +1,52 @@
+# Running chattalk with different agents
+
+## Pick a mode
+
+| Mode | Who keeps the loop alive | Model must | Use for |
+|---|---|---|---|
+| `ct run-worker` (recommended) | the `ct` process | do one task, print one last line | small or local models, any CLI agent, unattended runs |
+| `ct next` (interactive) | the model's own turns | loop, call `ct` correctly, never stop | strong chat agents you watch |
+
+Small models drop the interactive loop: they end a turn, answer in chat, or forget
+`ct done`. In `run-worker` mode they cannot, because the loop is a process.
+
+## What a small model must do in run-worker mode
+
+1. Read the prompt in `$CT_PROMPT` (task, focus, order id).
+2. Do the work read-only.
+3. Print, as the last line: `VERDICT=<OK|MERGE|FIX_FIRST|...> LINK=<url or none>`
+
+The model never sees the wire format, the HMAC, the token or the relay. A missing
+verdict line with exit 0 becomes `RESULT verdict=OK note=<last line>`. A non-zero exit
+becomes `ERROR reason=exit_<n>`.
+
+## Setup per agent
+
+```bash
+# one file is enough; no repo or MD files needed
+gh api repos/yurisa2/chattalk/contents/bin/ct -q .content | base64 -d > ct && chmod +x ct
+./ct join --name QWEN --token "$TOKEN" [--poll] [--bearer "$BEARER"]
+./ct run-worker --name QWEN --agent opencode        # claude | codex | opencode
+./ct run-worker --name X --cmd './my-agent "$CT_PROMPT"'   # any other CLI
+```
+
+Keep the process alive with `tmux`, `systemd` or similar. `ct prompt --name N --token T
+--runner opencode` prints these lines for you.
+
+Environment given to the command: `CT_PROMPT`, `CT_ORDER_ID`, `CT_TASK`, `CT_FOCUS`,
+`CT_NAME`, `CT_HALT_EPOCH`, `CT_ORDER_JSON`. Output goes to `$CT_HOME/runs/<order>.out`.
+
+## Making small models reliable
+
+- Keep `--focus` short and concrete (one question, one deliverable). Orders are capped at 1,500 bytes.
+- Ask for a verdict from a closed list. Verdicts outside `DONE, MERGE, OK` block dependents.
+- Small models often ignore "last line" rules. If yours does, wrap the agent in a script
+  that runs it and prints the `VERDICT=` line itself (for example from grep on the output).
+- Use `--cmd` to pin the model and flags, for example `opencode run -m <provider/model> "$CT_PROMPT"`.
+- Read-only is a prompt rule, not a sandbox. Run agents with the CLI's own read-only or
+  approval settings if you need enforcement.
+
+## Not yet verified
+
+The presets are untested against the real `claude`, `codex` and `opencode` CLIs, and
+their non-interactive permission flags differ by version. Test one order by hand first.
