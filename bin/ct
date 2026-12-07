@@ -1326,6 +1326,12 @@ class Orch(Node):
                 if not orig:
                     raise OrchError("unknown retry_of", "BAD_ID")
                 orig["retried_by"] = oid
+                if orig["state"] < TERMINAL:      # stop the old run, then redirect
+                    self.terminate(st, orig, "CANCELLED", reason="retried")
+                    if not orig.get("held"):
+                        self.queue(st, make_frame(self.key, "ORCH", orig["worker"],
+                                                  "CANCEL", {"oid": retry_of,
+                                                             **self.lease_body(st)}))
             att = {"id": oid, "seq": len(st["attempts"]), "worker": to, "task": task, "focus": focus,
                    "state": DISPATCHING, "deps": deps, "held": bool(deps),
                    "unblock_on": list(unblock_on), "wire": None, "outcome": None}
@@ -1463,7 +1469,7 @@ class Orch(Node):
             self.terminate(st, att, "RESULT", verdict=fr.body.get("verdict", ""),
                            link=fr.body.get("link", ""), note=fr.body.get("note", ""))
             self.emit(st, "RESULT", oid=att["id"], worker=att["worker"],
-                      verdict=att["verdict"], link=att["link"])
+                      verdict=att["verdict"], link=att["link"], note=att["note"])
         else:
             self.terminate(st, att, "ERROR", reason=fr.body.get("reason", ""))
             self.emit(st, "ERROR", oid=att["id"], worker=att["worker"],
@@ -2021,6 +2027,9 @@ def cmd_orch_status(a):
     for k, v in st["attempts"].items():
         d = {"state": STATE_NAMES[v["state"]], "outcome": v["outcome"],
              "worker": v["worker"]}
+        for f in ("note", "reason"):
+            if v.get(f):
+                d[f] = v[f]
         age = attempt_age(v, t)
         if age is not None:
             d["age"] = age
