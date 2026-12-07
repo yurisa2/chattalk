@@ -198,8 +198,8 @@ def test_mint_overrides_beat_profile(ct):
 
 
 def test_mint_rejects_conflicting_flags():
-    assert run_cli(["mint", "--poll", "--stream"], {}).returncode == 2
-    assert run_cli(["mint", "--b64", "--no-b64"], {}).returncode == 2
+    assert run_cli(["mint", "--poll", "--stream"], {}).returncode == 64
+    assert run_cli(["mint", "--b64", "--no-b64"], {}).returncode == 64
 
 
 def test_v110_token_still_streams_plain(ct):

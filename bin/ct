@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ct - ChatTalk CT1 v1.0 (V3.2) relay coordinator.
+"""ct - ChatTalk relay coordinator (CT1 protocol).
 
 Python 3.9+ standard library and `curl` only. Release boundary: read-only /
 local-draft-only. Neither workers nor ORCH perform external mutations; ORCH
@@ -23,10 +23,10 @@ import sys
 import time
 
 VERSION = "1.0"
-RELEASE = "1.2.0"
+RELEASE = "1.3.0"
 CT_BIN = os.path.realpath(__file__)
 WAKE_ON = ("CHAT", "RESULT", "ERROR", "ORPHANED", "BLOCKED_DEPENDENCY",
-           "WORKER_JOINED", "STALLED")
+           "WORKER_JOINED", "STALLED", "HUMAN")
 RESERVED = ("OP", "ORCH")
 WORKER_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,15}$")
 HANDLE_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,15}$")
@@ -94,30 +94,88 @@ class NoActive(CtError):
     code = "NO_ACTIVE"
 
 
-ROLE_WORKER = """ROLE: worker (read-only). You do read-only work for ORCH. Never merge, push,
-deploy, delete, or change anything outside your own scratch folder. Put no secrets
-in any field. Finish every order by reporting through ct, never only in chat:
+class NotJoined(CtError):
+    code = "NOT_JOINED"
+
+
+class UsageError(CtError):
+    code = "USAGE"
+
+
+# One table for every ct exit code: main(), the role text and the docs use it.
+EXIT_CODES = (
+    (0, "OK", "done; an order or event was returned"),
+    (1, "PENDING", "not published yet: run ct flush"),
+    (2, "NO_ORDER", "nothing yet: run the command again"),
+    (3, "HANDOFF_UNCERTAIN", "use --resume-active or --abandon-active"),
+    (4, "SUPERSEDED", "another copy took your name: stop"),
+    (5, "JOIN_FAILED", "ORCH never answered the join: tell OP"),
+    (6, "CT_ERROR", "ct refused: read stderr (NOT_JOINED, LEASE_HELD, ...)"),
+    (7, "HUMAN", "a person wrote to you: ct reply, then ct next"),
+    (8, "NO_ACTIVE", "no open order: nothing to finish"),
+    (10, "RELAY_ACCEPTED", "ct say: sent, ORCH has not answered yet"),
+    (11, "DELIVERY_UNKNOWN", "ct say: may or may not have arrived"),
+    (12, "RELAY_REJECTED", "ct say: the relay refused it"),
+    (64, "USAGE", "bad command line: read the usage text"),
+    (70, "CRASH", "bug in ct: report it"),
+    (75, "QUOTA", "relay quota used up: wait, then retry"),
+)
+EXIT = dict((n, c) for c, n, _ in EXIT_CODES)
+# Events `ct orch-next` can return (also in CT_EVENTS_JSON).
+EVENTS = (
+    ("WORKER_JOINED", "a worker joined"),
+    ("RESULT", "a worker finished an order"),
+    ("ERROR", "a worker failed an order"),
+    ("ORPHANED", "an open order lost its worker"),
+    ("BLOCKED_DEPENDENCY", "an order was blocked by a failed dependency"),
+    ("CHAT", "OP wrote: answer with orch-reply --re <id>"),
+    ("STALLED", "an order is late: tell OP, maybe --retry-of"),
+    ("HUMAN", "a person wrote on the page: answer with ct reply --name ORCH"),
+    ("stale_control", "an old OP command was ignored"),
+    ("multipart_incomplete", "a long message never completed"),
+)
+RESULT_FORMAT = "VERDICT=<OK|MERGE|FIX_FIRST|...> LINK=<url or none>"
+HUMAN_RULE = ('If ct next exits 7, a person wrote to you: answer once with '
+              'ct reply --name <NAME> "<text>", then run ct next again. '
+              'Never stop the loop to chat.')
+ROLE_LABEL = {"Worker": "worker", "Orch": "orchestrator"}
+
+
+ROLE_WORKER = """ROLE: worker (read-only). You do read-only work for ORCH.
+Never merge, push, deploy, delete, or change anything outside your own scratch folder.
+Put no secrets in any field.
+Finish every order through ct, never only in chat:
   ct done  --name <NAME> --verdict <OK|MERGE|FIX_FIRST|...> --link <url> --note "<short>"
   ct error --name <NAME> --reason "<short>"
-If done/error fails to publish, run: ct flush --name <NAME>
-Loop: ct next --name <NAME> --timeout 120 -> do the order -> ct done/error -> ct next.
-ct next exits: 0 order (JSON), 2 nothing yet, 3 handoff uncertain (use --resume-active
-or --abandon-active), 4 superseded (stop), 5 join failed.
-Default pass verdicts: DONE, MERGE, OK. Any other verdict blocks dependent orders."""
+If done or error says pending (exit 1), run: ct flush --name <NAME>
+Loop: ct next --name <NAME> --timeout 120 -> do the order -> ct done or ct error -> ct next.
+%(human)s
+Last output line when you run under run-worker: %(fmt)s
+Verdicts DONE, MERGE and OK pass. Any other verdict blocks dependent orders.
+Exit codes of every ct command:
+%(exits)s""" % {"human": HUMAN_RULE, "fmt": RESULT_FORMAT, "exits": "\n".join(
+    "  %d %s: %s" % x for x in EXIT_CODES)}
 
-ROLE_ORCH = """ROLE: ORCH (read-only). You coordinate workers and propose actions to OP; you never
-merge, push, deploy or delete. Loop: ct orch-next --timeout 60 prints one JSON event
-(WORKER_JOINED, RESULT, ERROR, ORPHANED, BLOCKED_DEPENDENCY, CHAT, stale_control).
-Dispatch: ct orch-order --to W --task VERIFY --focus "<what>" [--id X] [--after A,B]
-[--unblock-on DONE,MERGE,OK] [--retry-of X]. Answer chat: ct orch-reply --re <id> "<text>".
-Status: ct orch-status (shows attempt age). Stalls: ct watch [--ack-after 600]
-[--result-after 1800] emits one STALLED event and one ALERT to OP per stalled order. Verify a result yourself before relaying it. A worker silent
-10 minutes after an order: tell OP and re-send with --retry-of. After !halt do not
-dispatch until !resume. Put no secrets in orders; share links.
-Daemon mode: ct run-orch --agent <claude|codex|opencode> | --cmd C keeps ORCH on the relay
-without a model (HELLO, ACK, RESULT, !status/!halt/!resume, stall ALERTs) and starts the
-model only for decision events, passed in CT_EVENTS_JSON (not orch-next). Call
-$CT_BIN orch-order / orch-reply / orch-status, then exit. One ORCH holds the fleet lease; if ct says LEASE_HELD this ORCH is on standby: stop."""
+ROLE_ORCH = """ROLE: ORCH (read-only). You coordinate workers and propose actions to OP.
+You never merge, push, deploy or delete. Put no secrets in orders; share links.
+Loop: ct orch-next --timeout 60 prints one JSON event. Events:
+%(events)s
+Dispatch: ct orch-order --to W --task VERIFY --focus "<what>"
+  optional: --id X  --after A,B  --unblock-on DONE,MERGE,OK  --retry-of X
+Answer OP chat: ct orch-reply --re <id> "<text>"
+Answer a person on the page (HUMAN): ct reply --name ORCH "<text>"
+Status: ct orch-status (shows how old each open order is).
+Stalls: ct watch [--ack-after 600] [--result-after 1800] (one STALLED event and one ALERT each).
+Verify a result yourself before you relay it.
+A worker silent for 10 minutes after an order: tell OP, re-send with --retry-of.
+After !halt do not dispatch until !resume.
+Daemon: ct run-orch --agent <claude|codex|opencode> | --cmd C serves the relay without a model.
+  It starts you only for decision events, in CT_EVENTS_JSON: do not call orch-next.
+  Use $CT_BIN orch-order / orch-reply / reply / orch-status, then exit.
+One ORCH holds the fleet lease. If ct says LEASE_HELD, this ORCH is on standby: stop.
+Exit codes of every ct command:
+%(exits)s""" % {"events": "\n".join("  %s: %s" % e for e in EVENTS),
+                "exits": "\n".join("  %d %s: %s" % x for x in EXIT_CODES)}
 
 AGENTS = {
     "claude": 'claude -p "$CT_PROMPT"',
@@ -139,10 +197,9 @@ def order_prompt(name, o):
     return ("You are worker %s in a read-only ChatTalk fleet. Do this order now, "
             "read-only (no merge, push, deploy, delete; no secrets).\n"
             "Task: %s\nFocus: %s\nOrder id: %s\n"
-            "When finished, make your LAST output line exactly: "
-            "VERDICT=<OK|MERGE|FIX_FIRST|...> LINK=<url or none>\n"
+            "When finished, make your LAST output line exactly: %s\n"
             "Put any longer findings in a GitHub comment or file and link it."
-            % (name, o["task"], o["focus"], o["oid"]))
+            % (name, o["task"], o["focus"], o["oid"], RESULT_FORMAT))
 
 
 # --------------------------------------------------------------------------
@@ -425,9 +482,38 @@ def load_config(home):
 
 DEFAULT_SERVER = "https://www.sa2.com.br/agentntfy"
 RELAY_PROFILES = {
-    DEFAULT_SERVER: {"poll": True, "b64": True},
-    "https://ntfy.sh": {"poll": False, "b64": False},
+    DEFAULT_SERVER: {"poll": True, "b64": True, "plain_max": 60000},
+    "https://ntfy.sh": {"poll": False, "b64": False, "plain_max": 4096},
 }
+PLAIN_MAX = 4096          # unknown relays: the ntfy.sh limit
+PLAIN_PARTS = 10
+
+
+def split_plain(text, limit):
+    """Cut text into parts of at most `limit` bytes, each starting "(k/n) ".
+    One part that fits has no marker. shortcut: cuts mid-word, until readers complain."""
+    if len(text.encode("utf-8")) <= limit:
+        return [text]
+    n = 2
+    while True:
+        budget = limit - len("(%d/%d) " % (n, n))
+        if budget < 100:
+            raise CtError("relay limit too small for a split reply")
+        chunks, cur, size = [], [], 0
+        for ch in text:
+            w = len(ch.encode("utf-8"))
+            if size + w > budget:
+                chunks.append("".join(cur))
+                cur, size = [], 0
+            cur.append(ch)
+            size += w
+        chunks.append("".join(cur))
+        if len(chunks) <= n:
+            n = len(chunks)
+            return ["(%d/%d) %s" % (k, n, c) for k, c in enumerate(chunks, 1)]
+        if len(chunks) > PLAIN_PARTS:
+            raise CtError("reply too long: more than %d parts" % PLAIN_PARTS)
+        n = len(chunks)
 
 
 def mint_token(server=DEFAULT_SERVER, bearer=None, poll=None, b64=None):
@@ -484,6 +570,8 @@ class Transport(object):
         self.poll_mode = bool(poll)
         self.b64 = bool(b64)   # hide frame text from relay-side WAF filters
         self.url = "%s/%s" % (server.rstrip("/"), topic)
+        self.plain_max = RELAY_PROFILES.get(server.rstrip("/"), {}).get(
+            "plain_max", PLAIN_MAX)
         self.hdr = []
         if bearer:
             if not home:
@@ -511,10 +599,32 @@ class Transport(object):
             e.http = code
             raise e
 
-    def _post(self, line):
+    def publish_plain(self, text, title, tags="ct-mirror"):
+        """Readable line with a Title and Tags header, never base64. A 4xx is
+        raised to the caller and never retried. Long text goes out in parts."""
+        for part in split_plain(text, self.plain_max):
+            tries = 0
+            while True:
+                code, retry_after = self._post(
+                    part, ["-H", "Title: " + title, "-H", "Tags: " + tags])
+                if 200 <= code < 300:
+                    break
+                if code == 429:
+                    if retry_after is not None and retry_after <= self.max_retry_after \
+                            and tries < self.max_429_retries:
+                        tries += 1
+                        _sleep(retry_after)
+                        continue
+                    raise QuotaExhausted("QUOTA_EXHAUSTED")
+                e = PublishRejected("http %d" % code)
+                e.http = code
+                raise e
+        return True
+
+    def _post(self, line, extra=()):
         cmd = ["curl", "-sS", "--max-time", str(self.pub_timeout), "-X", "POST",
                "--data-binary", "@-", "-o", "/dev/null", "-D", "-"] \
-            + self.hdr + [self.url]
+            + self.hdr + list(extra) + [self.url]
         try:
             p = subprocess.run(cmd, input=line.encode("utf-8"),
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -552,13 +662,18 @@ class Transport(object):
                     continue
                 if m.get("event") == "message":
                     msg = m.get("message", "")
+                    tags = m.get("tags") or []
+                    meta = {"time": m.get("time"), "title": m.get("title", ""),
+                            "tags": tags,
+                            "human": not msg.startswith(("CT1|", "B64:"))
+                            and "ct-mirror" not in tags}
                     if msg.startswith("B64:"):
                         try:
                             msg = base64.urlsafe_b64decode(
                                 msg[4:].encode()).decode("utf-8")
                         except (ValueError, UnicodeDecodeError):
                             continue
-                    yield m.get("id"), msg
+                    yield m.get("id"), msg, meta
         finally:
             if p.poll() is None:
                 p.kill()
@@ -576,7 +691,11 @@ class Node(object):
     def __init__(self, name, home=None, transport=None):
         self.name = name
         self.home = home or home_for(name)
-        self.cfg = load_config(self.home)
+        try:
+            self.cfg = load_config(self.home)
+        except FileNotFoundError:
+            raise NotJoined("%s has not joined: run ct join --name %s --token <TOKEN>"
+                            % (name, name))
         self.key = bytes.fromhex(self.cfg["key"])
         self.t = transport or Transport(self.cfg["server"], self.cfg["topic"],
                                         self.cfg.get("bearer"), self.home,
@@ -613,6 +732,21 @@ class Node(object):
             self._pub_depth = 0
             os.close(fd)
 
+    def title(self):
+        return "%s (%s)" % (self.name, ROLE_LABEL[type(self).__name__])
+
+    def queue_plain(self, st, text):
+        """Plain reply for the page; sent by flush(). Human-facing, not a frame."""
+        st.setdefault("plain_outbox", []).append({"id": new_id(), "text": text})
+
+    def publish_plain(self, text):
+        """Publish a readable reply now; errors go to the caller."""
+        bad = [self.cfg["key"]] + ([self.cfg["bearer"]] if self.cfg.get("bearer") else [])
+        if any(b in text for b in bad):
+            raise CtError("reply contains the key or bearer", "SECRET_IN_TEXT")
+        with self.publish_lock():
+            return self.t.publish_plain(text, self.title())
+
     def queue(self, st, wire):
         fid = wire.split("|")[2]
         st[self.OUTBOX].append({"id": fid, "wire": wire})
@@ -627,7 +761,7 @@ class Node(object):
             st = self.store.read()
             q = st[self.OUTBOX]
             if not q:
-                return True
+                return self._flush_plain_locked()
             item = q[0]
             try:
                 self.t.publish(item["wire"])
@@ -636,6 +770,31 @@ class Node(object):
             with self.store.txn() as s:
                 if s[self.OUTBOX] and s[self.OUTBOX][0]["wire"] == item["wire"]:
                     s[self.OUTBOX].pop(0)
+
+    def _flush_plain_locked(self):
+        """A 4xx drops the reply (noted, never retried); other errors keep it."""
+        while True:
+            q = self.store.read().get("plain_outbox") or []
+            if not q:
+                return True
+            item = q[0]
+            try:
+                self.t.publish_plain(item["text"], self.title())
+                note = None
+            except PublishRejected as e:
+                if not 400 <= getattr(e, "http", 0) < 500:
+                    return False
+                note = "plain reply dropped: %s" % e
+            except (PublishUnknown, CtError):
+                return False
+            with self.store.txn() as s:
+                if s["plain_outbox"] and s["plain_outbox"][0]["id"] == item["id"]:
+                    s["plain_outbox"].pop(0)
+                if note:
+                    s["notes"] = (s.get("notes", []) + [note])[-50:]
+
+    def handle_human(self, st, mid, text, meta):
+        pass
 
     def after_frame(self):
         self.flush()
@@ -649,16 +808,21 @@ class Node(object):
         cursor = self.store.read().get("cursor")
         gen = self.t.stream(cursor, timeout)
         try:
-            for cur, line in gen:
+            for cur, line, meta in gen:
                 n += 1
-                try:
-                    fr = parse_wire(self.key, line)
-                except CodecError:
-                    fr = None
+                fr = None
+                human = meta.get("human")
+                if not human:
+                    try:
+                        fr = parse_wire(self.key, line)
+                    except CodecError:
+                        pass
                 with self.store.txn() as st:
                     st["cursor"] = cur
                     if fr is not None:
                         self.handle(st, fr)
+                    elif human and cur:
+                        self.handle_human(st, cur, line, meta)
                 self.after_frame()
                 if until and until():
                     break
@@ -689,6 +853,18 @@ def fence_lease(st, body):
     return True, False
 
 
+ADDR_RE = re.compile(r"^\s*@([A-Za-z][A-Za-z0-9_]{1,15})(?=[\s,:]|$)")
+HUMAN_MAX = 4000
+
+
+def parse_address(text):
+    """(NAME or None, rest). NAME is upper-case; rest drops the @NAME prefix."""
+    m = ADDR_RE.match(text)
+    if not m:
+        return None, text.strip()
+    return m.group(1).upper(), text[m.end():].lstrip(" ,:").strip()
+
+
 def prune_seen(seen, limit=2000):
     if len(seen) > limit + 500:
         for k in sorted(seen, key=lambda x: seen[x])[:len(seen) - limit]:
@@ -712,7 +888,8 @@ class Worker(Node):
                 "active": None, "pending_terminal": None,
                 "lease_seen": 0, "rehello_at": None, "rehello_tries": 0,
                 "last_completed_order_id": None, "done_ids": [],
-                "outbox": [], "seen_ids": {}, "mp": {}, "notes": []}
+                "outbox": [], "seen_ids": {}, "mp": {}, "notes": [],
+                "human_inbox": [], "plain_outbox": []}
 
     def init_state(self):
         """(Re)join: fresh instance id; any older instance gets superseded."""
@@ -831,6 +1008,31 @@ class Worker(Node):
                 os.killpg(a["pgid"], signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
                 pass
+
+    # ---- human lines ------------------------------------------------------
+    def handle_human(self, st, mid, text, meta):
+        key = "H-" + mid
+        if key in st["seen_ids"]:
+            return
+        st["seen_ids"][key] = int(now())
+        prune_seen(st["seen_ids"])
+        to, rest = parse_address(text)
+        if to not in (self.name, "ALL"):
+            return
+        inbox = st.setdefault("human_inbox", [])
+        inbox.append({"id": mid, "text": rest[:HUMAN_MAX],
+                      "to": to, "title": meta.get("title", "")})
+        del inbox[:-20]
+
+    @staticmethod
+    def human_ready(st):
+        return bool(st.get("human_inbox")) and not st["active"] \
+            and not st["pending_terminal"]
+
+    def pop_human(self):
+        with self.store.txn() as s:
+            h = s["human_inbox"].pop(0)
+        return h
 
     # ---- joining ----------------------------------------------------------
     def maybe_hello(self):
@@ -961,6 +1163,10 @@ class Worker(Node):
                 return 4, {"state": "SUPERSEDED"}
             if st["state"] == "JOIN_FAILED":
                 return 5, {"state": "JOIN_FAILED"}
+            if self.human_ready(st):
+                h = self.pop_human()
+                h["kind"] = "human"
+                return 7, h
             if self.can_claim(st):
                 with self.store.txn() as s:
                     o = self.claim(s)
@@ -969,7 +1175,8 @@ class Worker(Node):
             if time.time() >= deadline:
                 return 2, {"state": "NO_ORDER"}
             self.poll(min(STREAM_CHUNK, max(1, int(deadline - time.time()))),
-                      until=lambda: self.can_claim(self.store.read()))
+                      until=lambda: self.can_claim(self.store.read())
+                      or self.human_ready(self.store.read()))
 
     def order_out(self, st, o):
         d = dict(o)
@@ -1016,12 +1223,42 @@ class Worker(Node):
             self.check_child()
             st = self.store.read()
             claimed = st["active"] and st["active"]["h"] == "CLAIMED"
+            if self.proc is None and self.human_ready(st):
+                self.run_human(cmd, self.pop_human())
+                continue
             if self.proc is None and (claimed or self.can_claim(st)):
                 self.launch(cmd)
             if max_loops is not None and loops >= max_loops:
                 return 0
             self.poll(STREAM_CHUNK, until=lambda: self.proc is not None
                       and self.proc.poll() is not None)
+
+    def run_human(self, cmd, h):
+        """Run the agent once for a human line; its last REPLY=<text> goes to the page.
+        shortcut: runs inline (300 s cap), so orders wait; upgrade if that hurts."""
+        runs = os.path.join(self.home, "runs")
+        os.makedirs(runs, 0o700, exist_ok=True)
+        prompt = ("You are worker %s in a read-only ChatTalk fleet. A person wrote to "
+                  "you on the page:\n%s\nAnswer in one or two plain sentences. Make "
+                  "your LAST output line exactly: REPLY=<your answer>"
+                  % (self.name, h["text"]))
+        env = dict(os.environ)
+        env.update({"CT_HUMAN_TEXT": h["text"], "CT_NAME": self.name,
+                    "CT_BIN": CT_BIN, "CT_PROMPT": prompt})
+        last = ""
+        try:
+            p = subprocess.run(["/bin/sh", "-c", cmd], env=env, timeout=300,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               start_new_session=True)
+            lines = [x for x in p.stdout.decode("utf-8", "replace").splitlines()
+                     if x.strip()]
+            last = lines[-1].strip() if lines else ""
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        answer = last[6:].strip() if last.startswith("REPLY=") else ""
+        with self.store.txn() as st:
+            self.queue_plain(st, answer or "I could not answer that.")
+        self.flush()
 
     def reap(self, kill=False):
         if self.proc is not None:
@@ -1116,7 +1353,7 @@ class Orch(Node):
                 "orch_turn": None, "pending_wake": [], "orch_inst": None,
                 "lease": 0, "lease_seen": 0, "lease_other": None,
                 "lease_role": None, "lease_ttl": DEFAULT_LEASE_TTL,
-                "claim_until": 0, "lease_renew_at": 0}
+                "claim_until": 0, "lease_renew_at": 0, "plain_outbox": []}
 
     # ---- lease (one active ORCH per fleet) ---------------------------------
     # lease_role: None = no lease protocol (interactive ORCH), claiming, holder,
@@ -1499,18 +1736,10 @@ class Orch(Node):
         st["seen_ids"][hid] = fr.ts
         cmd = fr.body.get("cmd", "")
         if cmd == "halt":
-            st["halt_epoch"] += 1
-            st["paused"] = True
-            for att in st["attempts"].values():
-                if att["state"] < TERMINAL:
-                    self.terminate(st, att, "CANCELLED")
-            self.queue(st, make_frame(self.key, "ORCH", "*", "CANCEL", {
-                "scope": "ALL", "halt_epoch": st["halt_epoch"],
-                **self.lease_body(st)}))
+            self.do_halt(st)
             text = "halted halt_epoch=%d" % st["halt_epoch"]
         elif cmd == "resume":
-            st["paused"] = False
-            self.eval_deps(st)
+            self.do_resume(st)
             text = "resumed halt_epoch=%d" % st["halt_epoch"]
         elif cmd == "status":
             text = self.status_text(st)
@@ -1524,6 +1753,86 @@ class Orch(Node):
         for k in [k for k in co if t - co[k]["ts"] > 86400]:
             del co[k]
         self.queue(st, wire)
+
+    def do_halt(self, st):
+        st["halt_epoch"] += 1
+        st["paused"] = True
+        for att in st["attempts"].values():
+            if att["state"] < TERMINAL:
+                self.terminate(st, att, "CANCELLED")
+        self.queue(st, make_frame(self.key, "ORCH", "*", "CANCEL", {
+            "scope": "ALL", "halt_epoch": st["halt_epoch"],
+            **self.lease_body(st)}))
+
+    def do_resume(self, st):
+        st["paused"] = False
+        self.eval_deps(st)
+
+    # ---- human lines (plain text from the relay page) ---------------------
+    PLAIN_CMDS = ("!status", "!halt", "!resume", "!help")
+    PLAIN_NAMES = {"RESULT": "done", "ERROR": "failed", "CANCELLED": "cancelled",
+                   "ORPHANED": "orphaned", "BLOCKED_DEPENDENCY": "blocked",
+                   "DISPATCHING": "sending", "DISPATCHED": "sent",
+                   "CLAIMED": "working"}
+    HELP_TEXT = ("Commands: !status shows the fleet, !halt stops all work, !resume lets it "
+                 "go on, !help shows this. Start a line with @NAME to talk to one agent, "
+                 "or @ALL to talk to everyone. Any other text goes to ORCH.")
+
+    @staticmethod
+    def agents_text(st):
+        names = ", ".join(sorted(st["workers"]))
+        return "Agents here: %s." % names if names else "No agents have joined yet."
+
+    @classmethod
+    def plain_status(cls, st):
+        counts = {}
+        for a in st["attempts"].values():
+            k = a["outcome"] if a["state"] == TERMINAL else STATE_NAMES[a["state"]]
+            k = cls.PLAIN_NAMES.get(k, k.lower())
+            counts[k] = counts.get(k, 0) + 1
+        orders = ", ".join("%d %s" % (v, k) for k, v in sorted(counts.items()))
+        return "%s. %s Orders: %s." % (
+            "Halted" if st["paused"] else "Running", cls.agents_text(st),
+            orders or "none")
+
+    def handle_human(self, st, mid, text, meta):
+        if self.passive(st):
+            return
+        key = "H-" + mid
+        if key in st["seen_ids"]:
+            return
+        t = now()
+        st["seen_ids"][key] = int(t)
+        prune_seen(st["seen_ids"])
+        to, rest = parse_address(text)
+        if to is not None and to not in ("ORCH", "ALL"):
+            if to not in st["workers"]:
+                self.queue_plain(st, "No agent named %s. %s" % (to, self.agents_text(st)))
+            return
+        cmd = text.strip().lower()
+        if to is None and cmd in self.PLAIN_CMDS:
+            try:
+                age = t - float(meta.get("time"))
+            except (TypeError, ValueError):
+                age = HELLO_SKEW + 1
+            if age > HELLO_SKEW:
+                reply = ("That command is more than 2 minutes old, so I ignored it. "
+                         "Send it again if you still want it.")
+            elif cmd == "!halt":
+                self.do_halt(st)
+                reply = "Halted. Send !resume to continue."
+            elif cmd == "!resume":
+                self.do_resume(st)
+                reply = "Resumed."
+            elif cmd == "!help":
+                reply = self.HELP_TEXT
+            else:
+                reply = self.plain_status(st)
+            self.queue_plain(st, reply)
+            return
+        self.emit(st, "HUMAN", id=mid, time=meta.get("time"),
+                  title=meta.get("title", ""), to=to or "ORCH",
+                  text=text.strip()[:HUMAN_MAX])
 
     @staticmethod
     def status_text(st):
@@ -1699,7 +2008,8 @@ class Orch(Node):
                 "for the events in CT_EVENTS_JSON. Do not call orch-next. Decide, act "
                 "with $CT_BIN orch-order / orch-reply / orch-status, then exit. An "
                 "event with redelivered=true may already be handled: run $CT_BIN "
-                "orch-status before acting on it.\nEVENTS: "
+                "orch-status before acting on it. Answer a HUMAN event with "
+                "$CT_BIN reply --name ORCH \"<text>\".\nEVENTS: "
                 + json.dumps(events, sort_keys=True))
 
     def maybe_start_turn(self, cmd):
@@ -1916,21 +2226,21 @@ def cmd_done(a):
     w = Worker(a.name)
     ok = w.finish("RESULT", {"verdict": a.verdict, "link": a.link, "note": a.note})
     out({"published": ok, "pending": not ok})
-    return 0 if ok else 1
+    return EXIT["OK"] if ok else EXIT["PENDING"]
 
 
 def cmd_error(a):
     w = Worker(a.name)
     ok = w.finish("ERROR", {"reason": a.reason})
     out({"published": ok, "pending": not ok})
-    return 0 if ok else 1
+    return EXIT["OK"] if ok else EXIT["PENDING"]
 
 
 def cmd_flush(a):
     w = Worker(a.name)
     ok = w.flush_terminal() and w.flush()
     out({"flushed": ok})
-    return 0 if ok else 1
+    return EXIT["OK"] if ok else EXIT["PENDING"]
 
 
 def cmd_run_worker(a):
@@ -1958,8 +2268,10 @@ def cmd_prompt(a):
               "Run: ./ct join --name %s --token %s%s ; then run ./ct role worker and obey it.\n"
               "Loop forever: ./ct next --name %s --timeout 120 -> do the order read-only -> "
               "answer ONLY with ./ct done / ./ct error (a chat reply does not count) -> "
-              "./ct next again. Never stop to talk to me."
-              % (a.name, get, a.name, tok, " --poll" if a.poll else "", a.name))
+              "./ct next again. %s Result line under run-worker: %s"
+              % (a.name, get, a.name, tok, " --poll" if a.poll else "", a.name,
+                 HUMAN_RULE.replace("ct ", "./ct ").replace("<NAME>", a.name),
+                 RESULT_FORMAT))
     return 0
 
 
@@ -1967,8 +2279,9 @@ def cmd_say(a):
     op = Op(a.name)
     r = op.say(" ".join(a.text), a.retry_id, a.wait)
     out(r)
-    return {"ORCH_CONFIRMED": 0, "RELAY_ACCEPTED": 10, "DELIVERY_UNKNOWN": 11,
-            "RELAY_REJECTED": 12}[r["state"]]
+    return {"ORCH_CONFIRMED": 0, "RELAY_ACCEPTED": EXIT["RELAY_ACCEPTED"],
+            "DELIVERY_UNKNOWN": EXIT["DELIVERY_UNKNOWN"],
+            "RELAY_REJECTED": EXIT["RELAY_REJECTED"]}[r["state"]]
 
 
 def cmd_orch_next(a):
@@ -1976,7 +2289,7 @@ def cmd_orch_next(a):
     e = o.next_event(a.timeout)
     if e is None:
         out({"event": "NONE"})
-        return 2
+        return EXIT["NO_ORDER"]
     out(e)
     return 0
 
@@ -2002,8 +2315,26 @@ def cmd_run_orch(a):
 
 
 def cmd_orch_reply(a):
+    if a.human:
+        return cmd_reply(argparse.Namespace(name="ORCH", text=a.text))
+    if not a.re:
+        raise UsageError("orch-reply needs --re <id> or --human")
     Orch("ORCH").reply(a.re, " ".join(a.text), a.alert)
     out({"replied": a.re})
+    return 0
+
+
+def cmd_reply(a):
+    if not HANDLE_RE.match(a.name) or a.name == "OP":
+        raise UsageError("--name must be a worker handle or ORCH")
+    if a.name == "ORCH":
+        n = Orch("ORCH")
+        with n.store.txn() as st:
+            n.require_lease(st)
+    else:
+        n = Worker(a.name)
+    n.publish_plain(" ".join(a.text))
+    out({"replied": a.name})
     return 0
 
 
@@ -2041,13 +2372,30 @@ def cmd_orch_status(a):
     return 0
 
 
+class Parser(argparse.ArgumentParser):
+    """Usage errors exit 64, so they never look like "no order yet" (2)."""
+
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        self.exit(EXIT["USAGE"], "%s: error: %s\n" % (self.prog, message))
+
+
 def build_parser():
-    p = argparse.ArgumentParser(prog="ct", description="ChatTalk CT1 v1.0")
+    p = Parser(prog="ct", description="ChatTalk: CT1 protocol, release %s. "
+               "Coordinates AI agent sessions over a pub/sub relay." % RELEASE)
     p.add_argument("--version", action="version",
                    version="ct protocol CT1 release %s" % RELEASE)
-    sub = p.add_subparsers(dest="cmd", required=True)
-    s = sub.add_parser("mint")
-    s.add_argument("--server", default=DEFAULT_SERVER)
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="<command>")
+    name_help = "your handle, as given to ct join"
+
+    def add(name, help_, **kw):
+        s = sub.add_parser(name, help=help_, description=help_, **kw)
+        s.set_defaults(fn=globals()["cmd_" + name.replace("-", "_")])
+        return s
+
+    s = add("mint", "print a new token (relay topic + key)")
+    s.add_argument("--server", default=DEFAULT_SERVER,
+                   help="relay URL (default: AgentNtfy)")
     g = s.add_mutually_exclusive_group()
     g.add_argument("--poll", dest="poll", action="store_true", default=None,
                    help="force poll mode (relays without streaming)")
@@ -2058,93 +2406,97 @@ def build_parser():
                    help="force base64 on the relay (WAF-filtered relays)")
     g.add_argument("--no-b64", dest="b64", action="store_false",
                    help="force plain frames")
-    s.set_defaults(fn=cmd_mint)
-    s = sub.add_parser("join")
-    s.add_argument("--name", required=True)
-    s.add_argument("--token", required=True)
-    s.add_argument("--server")
-    s.add_argument("--bearer")
+    s = add("join", "join a fleet as a handle (ORCH, OP or a worker name)")
+    s.add_argument("--name", required=True, help="handle to join as, e.g. W1")
+    s.add_argument("--token", required=True, help="the ct1_ token from ct mint")
+    s.add_argument("--server", help="use this relay URL instead of the token's")
+    s.add_argument("--bearer", help="relay bearer token (or env CT_BEARER)")
     s.add_argument("--poll", action="store_true",
                    help="relay has no streaming (e.g. AgentNtfy): poll with ?poll=1")
-    s.set_defaults(fn=cmd_join)
-    s = sub.add_parser("next")
-    s.add_argument("--name", required=True)
-    s.add_argument("--timeout", type=int, default=30)
+    s = add("next", "worker: wait for the next order (exit 0) or human line (exit 7)")
+    s.add_argument("--name", required=True, help=name_help)
+    s.add_argument("--timeout", type=int, default=30,
+                   help="seconds to wait before exit 2 (default 30)")
     g = s.add_mutually_exclusive_group()
-    g.add_argument("--resume-active", action="store_true")
-    g.add_argument("--abandon-active", action="store_true")
-    s.set_defaults(fn=cmd_next)
-    s = sub.add_parser("done")
-    s.add_argument("--name", required=True)
-    s.add_argument("--verdict", default="OK")
-    s.add_argument("--link")
-    s.add_argument("--note")
-    s.set_defaults(fn=cmd_done)
-    s = sub.add_parser("error")
-    s.add_argument("--name", required=True)
-    s.add_argument("--reason", default="error")
-    s.set_defaults(fn=cmd_error)
-    s = sub.add_parser("flush")
-    s.add_argument("--name", required=True)
-    s.set_defaults(fn=cmd_flush)
-    s = sub.add_parser("run-worker")
-    s.add_argument("--name", required=True)
+    g.add_argument("--resume-active", action="store_true",
+                   help="after exit 3: continue the order that was handed off")
+    g.add_argument("--abandon-active", action="store_true",
+                   help="after exit 3: report that order as failed")
+    s = add("done", "worker: finish the open order with a RESULT")
+    s.add_argument("--name", required=True, help=name_help)
+    s.add_argument("--verdict", default="OK",
+                   help="OK, MERGE, DONE pass; others block dependents (default OK)")
+    s.add_argument("--link", help="URL with the findings")
+    s.add_argument("--note", help="short note for ORCH")
+    s = add("error", "worker: finish the open order with an ERROR")
+    s.add_argument("--name", required=True, help=name_help)
+    s.add_argument("--reason", default="error", help="short reason (no secrets)")
+    s = add("flush", "worker: publish frames still waiting (after exit 1)")
+    s.add_argument("--name", required=True, help=name_help)
+    s = add("run-worker", "worker: run a command once per order, keep the loop in ct")
+    s.add_argument("--name", required=True, help=name_help)
     g = s.add_mutually_exclusive_group(required=True)
-    g.add_argument("--cmd")
+    g.add_argument("--cmd", help="shell command to run per order (reads CT_PROMPT)")
     g.add_argument("--agent", choices=sorted(AGENTS),
                    help="preset: runs the agent CLI once per order")
-    s.set_defaults(fn=cmd_run_worker)
-    s = sub.add_parser("role")
-    s.add_argument("which", choices=["worker", "orch"])
-    s.set_defaults(fn=cmd_role)
-    s = sub.add_parser("prompt")
-    s.add_argument("--name", required=True)
-    s.add_argument("--token")
-    s.add_argument("--poll", action="store_true")
+    s = add("role", "print the built-in role rules for an agent")
+    s.add_argument("which", choices=["worker", "orch"], help="which role to print")
+    s = add("prompt", "print a ready prompt or setup for a worker agent")
+    s.add_argument("--name", required=True, help="worker handle, e.g. CODEX")
+    s.add_argument("--token", help="the ct1_ token (default: a <TOKEN> placeholder)")
+    s.add_argument("--poll", action="store_true",
+                   help="relay has no streaming: add --poll to the join line")
     s.add_argument("--runner", help="claude|codex|opencode|<any command>: print a "
                    "run-worker setup instead of an interactive prompt")
-    s.set_defaults(fn=cmd_prompt)
-    s = sub.add_parser("say")
-    s.add_argument("--name", default="OP")
-    s.add_argument("--retry-id")
-    s.add_argument("--wait", type=int, default=20)
-    s.add_argument("text", nargs="*")
-    s.set_defaults(fn=cmd_say)
-    s = sub.add_parser("orch-next")
-    s.add_argument("--timeout", type=int, default=30)
-    s.set_defaults(fn=cmd_orch_next)
-    s = sub.add_parser("orch-order")
-    s.add_argument("--to", required=True)
-    s.add_argument("--task", required=True)
-    s.add_argument("--focus", default="")
-    s.add_argument("--id")
-    s.add_argument("--after")
-    s.add_argument("--unblock-on")
-    s.add_argument("--retry-of")
-    s.set_defaults(fn=cmd_orch_order)
-    s = sub.add_parser("run-orch", help="ORCH daemon: serve the relay, wake a model "
-                       "only for decision events")
+    s = add("say", "OP: send chat text or !status, !halt, !resume to ORCH")
+    s.add_argument("--name", default="OP", help="your handle (default OP)")
+    s.add_argument("--retry-id", help="repeat an earlier say with the same id")
+    s.add_argument("--wait", type=int, default=20,
+                   help="seconds to wait for ORCH to answer (default 20)")
+    s.add_argument("text", nargs="*", help="the message")
+    s = add("reply", "answer a person on the relay page (plain text, any handle)")
+    s.add_argument("--name", required=True,
+                   help="your handle: a worker name or ORCH")
+    s.add_argument("text", nargs="+", help="the answer, in plain words")
+    s = add("orch-next", "ORCH: wait for the next event (exit 2 when none)")
+    s.add_argument("--timeout", type=int, default=30,
+                   help="seconds to wait (default 30)")
+    s = add("orch-order", "ORCH: send an order to a worker")
+    s.add_argument("--to", required=True, help="worker handle")
+    s.add_argument("--task", required=True, help="task word, e.g. VERIFY or REVIEW")
+    s.add_argument("--focus", default="", help="what to check (max about 1,000 bytes)")
+    s.add_argument("--id", help="order id (default: random)")
+    s.add_argument("--after", help="comma list of order ids this one waits for")
+    s.add_argument("--unblock-on", help="verdicts that unblock dependents "
+                   "(default DONE,MERGE,OK)")
+    s.add_argument("--retry-of", help="order id this one replaces")
+    s = add("run-orch", "ORCH daemon: serve the relay, wake a model only for "
+            "decision events")
     g = s.add_mutually_exclusive_group(required=True)
-    g.add_argument("--cmd")
-    g.add_argument("--agent", choices=sorted(AGENTS))
-    s.add_argument("--turn-timeout", type=int, default=300)
-    s.add_argument("--wake-on", default=",".join(WAKE_ON))
-    s.add_argument("--ack-after", type=int, default=600)
-    s.add_argument("--result-after", type=int, default=1800)
+    g.add_argument("--cmd", help="shell command started for each turn")
+    g.add_argument("--agent", choices=sorted(AGENTS), help="agent CLI preset")
+    s.add_argument("--turn-timeout", type=int, default=300,
+                   help="kill a turn after this many seconds (default 300)")
+    s.add_argument("--wake-on", default=",".join(WAKE_ON),
+                   help="comma list of events that start a turn")
+    s.add_argument("--ack-after", type=int, default=600,
+                   help="seconds before an unacknowledged order is STALLED")
+    s.add_argument("--result-after", type=int, default=1800,
+                   help="seconds before a claimed order is STALLED")
     s.add_argument("--lease-ttl", type=int, default=DEFAULT_LEASE_TTL,
                    help="ORCH lease seconds (3..%d); raise on ntfy.sh" % LEASE_TTL_MAX)
-    s.set_defaults(fn=cmd_run_orch)
-    s = sub.add_parser("orch-reply")
-    s.add_argument("--re", required=True)
-    s.add_argument("--alert", action="store_true")
-    s.add_argument("text", nargs="+")
-    s.set_defaults(fn=cmd_orch_reply)
-    s = sub.add_parser("watch", help="ORCH: report stalled orders once (STALLED + ALERT)")
-    s.add_argument("--ack-after", type=int, default=600)
-    s.add_argument("--result-after", type=int, default=1800)
-    s.set_defaults(fn=cmd_watch)
-    s = sub.add_parser("orch-status")
-    s.set_defaults(fn=cmd_orch_status)
+    s = add("orch-reply", "ORCH: answer OP's chat (--re) or a person (--human)")
+    s.add_argument("--re", help="id of the CHAT event to answer")
+    s.add_argument("--human", action="store_true",
+                   help="alias of: ct reply --name ORCH (plain text for the page)")
+    s.add_argument("--alert", action="store_true", help="send as an ALERT to OP")
+    s.add_argument("text", nargs="+", help="the answer")
+    s = add("watch", "ORCH: report stalled orders once (STALLED + ALERT)")
+    s.add_argument("--ack-after", type=int, default=600,
+                   help="seconds before an unacknowledged order is stalled")
+    s.add_argument("--result-after", type=int, default=1800,
+                   help="seconds before a claimed order is stalled")
+    s = add("orch-status", "ORCH: print workers, orders and the lease as JSON")
     return p
 
 
@@ -2154,13 +2506,19 @@ def main(argv=None):
         return args.fn(args)
     except QuotaExhausted:
         sys.stderr.write("QUOTA_EXHAUSTED\n")
-        return 75
+        return EXIT["QUOTA"]
     except NoActive as e:
         sys.stderr.write("%s: %s\n" % (e.code, e))
-        return 5
+        return EXIT["NO_ACTIVE"]
+    except UsageError as e:
+        sys.stderr.write("ct: error: %s\n" % e)
+        return EXIT["USAGE"]
     except CtError as e:
         sys.stderr.write("%s: %s\n" % (e.code, e))
-        return 6
+        return EXIT["CT_ERROR"]
+    except Exception as e:                 # a bug in ct: one line, a distinct code
+        sys.stderr.write("CRASH: %s: %s\n" % (type(e).__name__, e))
+        return EXIT["CRASH"]
 
 
 if __name__ == "__main__":
