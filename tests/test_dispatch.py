@@ -73,3 +73,39 @@ def test_pending_controls_publish_before_dispatch(world, ct):
     orch.flush()
     kinds = [x.split("|")[5] for x in world.relay.lines()]
     assert kinds.index("CANCEL") < kinds.index("ORDER")
+
+
+def test_two_processes_flushing_publish_each_frame_once(world, ct):
+    import threading
+    import time as _t
+    orch = world.node(ct.Orch, "ORCH")
+    world.join_worker(orch)
+    other = ct.Orch("ORCH", orch.home, orch.t.__class__(world.cfg["server"],
+                                                       world.cfg["topic"]))
+    other.t.poll_mode = True
+    world.relay.faults.append({"kind": "slow", "delay": 0.6, "match": "|ORDER|"})
+    t = threading.Thread(target=orch.create_order, args=("W1", "VERIFY", "x"),
+                         kwargs={"oid": "P1"})
+    t.start()
+    _t.sleep(0.3)                     # A is mid-publish; B flushes the same state
+    other.flush()
+    t.join()
+    assert world.relay.count("ORDER") == 1
+
+
+def test_two_workers_processes_publish_ack_once(world, ct):
+    import threading
+    import time as _t
+    orch = world.node(ct.Orch, "ORCH")
+    w = world.join_worker(orch)
+    with w.store.txn() as st:
+        w.queue(st, ct.make_frame(world.key, "W1", "ORCH", "ACK",
+                                  {"oid": "zz", "inst": st["inst"], "gen": 1}))
+    w2 = ct.Worker("W1", w.home, w.t.__class__(world.cfg["server"], world.cfg["topic"]))
+    world.relay.faults.append({"kind": "slow", "delay": 0.6, "match": "|ACK|"})
+    t = threading.Thread(target=w.flush)
+    t.start()
+    _t.sleep(0.3)
+    w2.flush()
+    t.join()
+    assert world.relay.count("ACK") == 1

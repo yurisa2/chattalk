@@ -523,12 +523,39 @@ class Node(object):
     def frame(self, to, typ, body, fid=None):
         return make_frame(self.key, self.name, to, typ, body, fid=fid)
 
+    @contextlib.contextmanager
+    def publish_lock(self):
+        """One publisher per runtime dir: read head -> publish -> pop must not
+        interleave with another ct process, or the relay stores a frame twice.
+        Separate from state.lock so state writes never wait on the network."""
+        depth = getattr(self, "_pub_depth", 0)
+        if depth:
+            self._pub_depth = depth + 1
+            try:
+                yield
+            finally:
+                self._pub_depth -= 1
+            return
+        fd = os.open(os.path.join(self.home, "publish.lock"),
+                     os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            self._pub_depth = 1
+            yield
+        finally:
+            self._pub_depth = 0
+            os.close(fd)
+
     def queue(self, st, wire):
         fid = wire.split("|")[2]
         st[self.OUTBOX].append({"id": fid, "wire": wire})
 
     def flush(self):
         """Publish queued frames in order. Returns True when queue is empty."""
+        with self.publish_lock():
+            return self._flush_locked()
+
+    def _flush_locked(self):
         while True:
             st = self.store.read()
             q = st[self.OUTBOX]
@@ -759,6 +786,10 @@ class Worker(Node):
         return self.flush_terminal()
 
     def flush_terminal(self):
+        with self.publish_lock():
+            return self._flush_terminal_locked()
+
+    def _flush_terminal_locked(self):
         st = self.store.read()
         pt = st["pending_terminal"]
         if not pt:
@@ -1091,6 +1122,10 @@ class Orch(Node):
         return oid
 
     def dispatch_pending(self):
+        with self.publish_lock():
+            return self._dispatch_locked()
+
+    def _dispatch_locked(self):
         while True:
             st = self.store.read()
             todo = [a for a in st["attempts"].values()

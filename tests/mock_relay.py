@@ -42,6 +42,13 @@ class MockRelay(object):
                         relay._store(text)
                         time.sleep(relay.hang)
                         return
+                    if k == "slow":           # stored and answered, but late
+                        time.sleep(fault.get("delay", 1.0))
+                        relay._store(text)
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(b"{}")
+                        return
                     if k == "drop_timeout":   # not stored, client never hears
                         time.sleep(relay.hang)
                         return
