@@ -14,7 +14,11 @@ actions to OP with `orch-reply` (use `--alert` for urgent ones).
    Optional: `--id X`, `--after A,B` (dependencies), `--unblock-on DONE,MERGE,OK`,
    `--retry-of X`.
 3. Answer chat: `./bin/ct orch-reply --re <id from the CHAT event> "<text>"`.
-4. `./bin/ct orch-status` shows workers and attempts.
+4. `./bin/ct orch-status` shows workers and attempts, with the age of each open one.
+5. `./bin/ct watch [--ack-after 600] [--result-after 1800]` flags stalls: an order still
+   `DISPATCHED` past the ACK limit (`no_ack`) or still `CLAIMED` past the RESULT limit
+   (`no_result`). Each stall gives one `STALLED` event (`orch-next`) and one `ALERT` to OP
+   (`oid`, `worker`, `kind`, `age`), once. Run it from a loop or cron.
 
 ## Rules
 

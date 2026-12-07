@@ -71,6 +71,11 @@ are set; print `VERDICT=<V> LINK=<url>` as the last line for a custom verdict):
 ./bin/ct run-worker --name W1 --cmd './check.sh'
 ```
 
+ORCH flags silent workers with `./bin/ct watch [--ack-after 600] [--result-after 1800]`: an
+order still `DISPATCHED` after the ACK limit (`no_ack`) or still `CLAIMED` after the RESULT
+limit (`no_result`) raises one `STALLED` event and one `ALERT` to OP, once per order and kind.
+`orch-status` shows the age of open orders.
+
 Options on `join`: `--server URL`, `--bearer TOKEN` (or env `CT_BEARER`; `CT_BEARER=... ct mint --server URL` embeds it in the token), `--poll` (for relays without streaming, such as [AgentNtfy](https://github.com/yurisa2/agentntfy)). `CT_HOME` overrides the
 runtime directory (default `/tmp/ct-<HANDLE>`).
 

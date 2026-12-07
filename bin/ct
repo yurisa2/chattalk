@@ -102,7 +102,8 @@ merge, push, deploy or delete. Loop: ct orch-next --timeout 60 prints one JSON e
 (WORKER_JOINED, RESULT, ERROR, ORPHANED, BLOCKED_DEPENDENCY, CHAT, stale_control).
 Dispatch: ct orch-order --to W --task VERIFY --focus "<what>" [--id X] [--after A,B]
 [--unblock-on DONE,MERGE,OK] [--retry-of X]. Answer chat: ct orch-reply --re <id> "<text>".
-Status: ct orch-status. Verify a result yourself before relaying it. A worker silent
+Status: ct orch-status (shows attempt age). Stalls: ct watch [--ack-after 600]
+[--result-after 1800] emits one STALLED event and one ALERT to OP per stalled order. Verify a result yourself before relaying it. A worker silent
 10 minutes after an order: tell OP and re-send with --retry-of. After !halt do not
 dispatch until !resume. Put no secrets in orders; share links."""
 
@@ -1017,8 +1018,8 @@ class Orch(Node):
                 "seen_ids": {}, "events": [], "mp": {}, "notes": []}
 
     # ---- helpers ------------------------------------------------------------
-    def emit(self, st, kind, **kw):
-        e = {"event": kind, "ts": int(now())}
+    def emit(self, st, event, **kw):
+        e = {"event": event, "ts": int(now())}
         e.update(kw)
         st["events"].append(e)
 
@@ -1153,6 +1154,7 @@ class Orch(Node):
                 a["published"] = True
                 if a["state"] == DISPATCHING:     # never regress
                     a["state"] = DISPATCHED
+                a.setdefault("dispatched_at", now())
 
     def flush(self):
         # Controls first (CANCEL ALL, JOIN_ACK, replies), then dispatches.
@@ -1234,6 +1236,9 @@ class Orch(Node):
         att = self.match_attempt(st, fr)
         if att and att["state"] < TERMINAL:
             self.advance(att, CLAIMED)
+            t = now()                      # ORCH's clock only; worker ts untrusted
+            att.setdefault("dispatched_at", t)
+            att.setdefault("claimed_at", t)
 
     def on_terminal(self, st, fr):
         att = self.match_attempt(st, fr)
@@ -1318,6 +1323,40 @@ class Orch(Node):
             for w in wires:
                 self.queue(st, w)
         self.flush()
+
+    def watch(self, ack_after=600, result_after=1800):
+        """One-shot stall check. Returns the stalls reported by this call."""
+        found = []
+        with self.store.txn() as st:
+            if st["paused"]:
+                return found
+            t = now()
+            for att in st["attempts"].values():
+                if att["state"] >= TERMINAL or att.get("held") \
+                        or att["state"] < DISPATCHED:
+                    continue
+                att.setdefault("dispatched_at", t)   # old fleets: no alert burst
+                if att["state"] == CLAIMED:
+                    att.setdefault("claimed_at", t)
+                    kind, since, limit = "no_result", att["claimed_at"], result_after
+                else:
+                    kind, since, limit = "no_ack", att["dispatched_at"], ack_after
+                done = att.setdefault("stall_alerted", {})
+                age = int(t - since)
+                if age <= limit or done.get(kind):
+                    continue
+                done[kind] = True
+                self.emit(st, "STALLED", oid=att["id"], worker=att["worker"],
+                          kind=kind, age=age)
+                self.queue(st, make_frame(
+                    self.key, "ORCH", "OP", "ALERT",
+                    {"oid": att["id"], "worker": att["worker"], "kind": kind,
+                     "age": age, "text": "stalled %s %s %ds" % (
+                         att["worker"], kind, age)}, fid="S-" + new_id()))
+                found.append({"oid": att["id"], "worker": att["worker"],
+                              "kind": kind, "age": age})
+        self.flush()
+        return found
 
     def recover(self):
         """Startup: pending controls first; honours paused/halt_epoch state."""
@@ -1556,12 +1595,32 @@ def cmd_orch_reply(a):
     return 0
 
 
+def cmd_watch(a):
+    out({"stalled": Orch("ORCH").watch(a.ack_after, a.result_after)})
+    return 0
+
+
+def attempt_age(v, t):
+    """Seconds in the current open state, else None."""
+    since = v.get("claimed_at") if v["state"] == CLAIMED else v.get("dispatched_at")
+    if v["state"] in (DISPATCHED, CLAIMED) and since:
+        return int(t - since)
+    return None
+
+
 def cmd_orch_status(a):
     st = Orch("ORCH").store.read()
+    t = now()
+    atts = {}
+    for k, v in st["attempts"].items():
+        d = {"state": STATE_NAMES[v["state"]], "outcome": v["outcome"],
+             "worker": v["worker"]}
+        age = attempt_age(v, t)
+        if age is not None:
+            d["age"] = age
+        atts[k] = d
     out({"text": Orch.status_text(st), "workers": st["workers"],
-         "attempts": dict((k, {"state": STATE_NAMES[v["state"]],
-                               "outcome": v["outcome"], "worker": v["worker"]})
-                          for k, v in st["attempts"].items())})
+         "attempts": atts})
     return 0
 
 
@@ -1643,6 +1702,10 @@ def build_parser():
     s.add_argument("--alert", action="store_true")
     s.add_argument("text", nargs="+")
     s.set_defaults(fn=cmd_orch_reply)
+    s = sub.add_parser("watch", help="ORCH: report stalled orders once (STALLED + ALERT)")
+    s.add_argument("--ack-after", type=int, default=600)
+    s.add_argument("--result-after", type=int, default=1800)
+    s.set_defaults(fn=cmd_watch)
     s = sub.add_parser("orch-status")
     s.set_defaults(fn=cmd_orch_status)
     return p
