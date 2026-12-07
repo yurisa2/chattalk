@@ -420,7 +420,20 @@ def load_config(home):
         return json.loads(f.read().decode("utf-8"))
 
 
-def mint_token(server="https://ntfy.sh", bearer=None, poll=False, b64=False):
+DEFAULT_SERVER = "https://www.sa2.com.br/agentntfy"
+RELAY_PROFILES = {
+    DEFAULT_SERVER: {"poll": True, "b64": True},
+    "https://ntfy.sh": {"poll": False, "b64": False},
+}
+
+
+def mint_token(server=DEFAULT_SERVER, bearer=None, poll=None, b64=None):
+    # poll/b64: True/False force the flag, None takes the relay profile
+    prof = RELAY_PROFILES.get(server.rstrip("/"), {})
+    if poll is None:
+        poll = prof.get("poll", False)
+    if b64 is None:
+        b64 = prof.get("b64", False)
     alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
     topic = "".join(secrets.choice(alphabet) for _ in range(24))
     payload = {"s": server.rstrip("/"), "t": topic, "k": secrets.token_hex(32)}
@@ -1850,11 +1863,17 @@ def build_parser():
                    version="ct protocol CT1 release %s" % RELEASE)
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("mint")
-    s.add_argument("--server", default="https://ntfy.sh")
-    s.add_argument("--poll", action="store_true",
-                   help="embed poll mode for relays without streaming")
-    s.add_argument("--b64", action="store_true",
-                   help="base64 each line on the relay (for WAF-filtered relays)")
+    s.add_argument("--server", default=DEFAULT_SERVER)
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--poll", dest="poll", action="store_true", default=None,
+                   help="force poll mode (relays without streaming)")
+    g.add_argument("--stream", dest="poll", action="store_false",
+                   help="force streaming")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--b64", dest="b64", action="store_true", default=None,
+                   help="force base64 on the relay (WAF-filtered relays)")
+    g.add_argument("--no-b64", dest="b64", action="store_false",
+                   help="force plain frames")
     s.set_defaults(fn=cmd_mint)
     s = sub.add_parser("join")
     s.add_argument("--name", required=True)

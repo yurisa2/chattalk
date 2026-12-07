@@ -12,6 +12,10 @@ this repository. Do not open a public issue for a security problem.
   sent this", not which one.
 - **Signed, not encrypted.** Frames are readable by anyone who can read the relay topic.
   Put no secrets in orders, results or chat; send links.
+- **The default relay is a personal host.** `ct mint` uses `https://www.sa2.com.br/agentntfy`,
+  run by the maintainer with no uptime promise. Its operator sees traffic volume and timing,
+  not content you could forge (frames are signed). Self-host AgentNtfy or use
+  `--server https://ntfy.sh` to avoid it.
 - **The token is a secret.** It is base64, not encrypted. A token minted with
   `CT_BEARER` also carries that bearer. Mint one per session and rotate after use.
 - **Read-only boundary is a convention.** Workers and ORCH are told not to mutate
