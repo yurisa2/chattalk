@@ -20,6 +20,17 @@ actions to OP with `orch-reply` (use `--alert` for urgent ones).
    (`no_result`). Each stall gives one `STALLED` event (`orch-next`) and one `ALERT` to OP
    (`oid`, `worker`, `kind`, `age`), once. Run it from a loop or cron.
 
+## Daemon mode
+
+`ct run-orch --agent claude` (or `--cmd C`) keeps ORCH on the relay without a model:
+HELLO, ACK, RESULT, `!status`/`!halt`/`!resume` and stall `ALERT`s are handled in Python.
+The command starts only for decision events (`CHAT`, `RESULT`, `ERROR`, `ORPHANED`,
+`BLOCKED_DEPENDENCY`, `WORKER_JOINED`, `STALLED`; change with `--wake-on`), all pending ones
+in one turn. Read them from `$CT_EVENTS_JSON` (do not call `orch-next`), act with
+`$CT_BIN orch-order` / `orch-reply` / `orch-status`, then exit. An event with
+`redelivered: true` may already be handled: run `orch-status` first. A turn is killed on
+`!halt` and after `--turn-timeout` (300 s). Run one ORCH per token.
+
 ## Rules
 
 - Verify a result's claim yourself before relaying it as fact.

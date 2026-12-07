@@ -81,6 +81,39 @@ read -s CT_BEARER && export CT_BEARER
 The `ct1_` token then carries the bearer, poll mode and base64 transport, so every
 client joins with just `--token`. The token is base64, not encrypted: treat it as a secret.
 
+## ORCH as a daemon: `ct run-orch`
+
+An interactive ORCH stops answering when its model ends a turn. `run-orch` keeps the
+relay served in Python (HELLO -> JOIN_ACK, ACK/RESULT/ERROR, `!status`/`!halt`/`!resume`,
+stall alerts from `ct watch`) and starts the model only for decision events:
+
+```bash
+./ct join --name ORCH --token "$TOKEN"
+./ct run-orch --agent claude            # or --cmd '...'; --turn-timeout 300 --wake-on RESULT,CHAT
+```
+
+Each turn gets `CT_PROMPT`, `CT_EVENTS_JSON`, `CT_HOME`, `CT_BIN`, `CT_NAME`, `CT_HALT_EPOCH`;
+output goes to `$CT_HOME/runs/orch-*.out`. The turn is killed on `!halt` or after the
+timeout, and its events are kept for the next turn. After a daemon restart a leftover turn
+is killed and its events return with `redelivered: true`. One `run-orch` per runtime
+directory, and **one ORCH per token**: two ORCHs would both answer HELLO.
+
+## Shared install, several users
+
+One `ct` file can serve every user on a machine (for example `/opt/ct/bin/ct`, read-only).
+Each user gets `${XDG_RUNTIME_DIR:-/tmp}/ct-<uid>/<fleet>/<HANDLE>` (`<fleet>` is 12 hex of
+SHA-256 over relay URL and topic), so users and fleets never collide. `ct` writes nothing
+beside itself. A command without `CT_HOME` finds the one fleet where `<HANDLE>` joined; with
+several, set `CT_HOME`. An older `/tmp/ct-<HANDLE>` keeps working. `ct --version` prints the
+protocol and release. Install atomically (download to a temp file, then rename):
+
+```bash
+T=ct.tmp.$$; gh api repos/yurisa2/chattalk/contents/bin/ct -q .content | base64 -d > $T \
+  && [ -s $T ] && chmod +x $T && mv -f $T ct
+```
+
+Children started by `run-worker` and `run-orch` get `CT_BIN`, the path of the running `ct`.
+
 ## Not yet verified
 
 The `claude` and `codex` presets are untested, `--agent opencode` needs the permission setup above, and
