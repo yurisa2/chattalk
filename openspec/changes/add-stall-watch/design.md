@@ -12,7 +12,7 @@ claimed" cannot be answered today. ORCH already emits events and can send `ALERT
    ORCH's clock only; worker `ts` values are not trusted for ages.
 2. **`ct watch` is a one-shot check.** It reads `fleet.json` under `state.lock`, marks
    `stall_alerted[kind] = true`, queues the ALERT in `pending_controls`, and flushes. Run it
-   from a loop, cron or `orch-next` caller. No new daemon. *Alternative:* fold it into
+   from a loop, cron or `orch-next` caller, and `add-run-orch-daemon` calls it every cycle. *Alternative:* fold it into
    `orch-next` on every call; rejected because callers poll at very different rates.
 3. **ALERT reuses the existing type.** Body `oid=..;worker=..;kind=no_ack|no_result;age=<s>`
    plus a short `text`. Old OP clients show it as a normal ALERT.
