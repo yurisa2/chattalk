@@ -67,18 +67,21 @@ export OPENCODE_CONFIG_CONTENT='{"permission":{"edit":"deny","webfetch":"deny","
 exec opencode run -m <provider/model> "$CT_PROMPT"
 ```
 
-## Self-hosted relay: AgentNtfy
+## Default relay: AgentNtfy
 
-[AgentNtfy](https://github.com/yurisa2/agentntfy) works (verified: order, RESULT, !status,
-!halt, !resume, second order). It needs a bearer token and has no streaming, and its
-WAF returns 403 for frames such as `...|CONTROL|cmd=...`. Mint with all three flags:
+`ct mint` defaults to [AgentNtfy](https://www.sa2.com.br/agentntfy) (verified: order,
+RESULT, !status, !halt, !resume, second order). It has no streaming and its WAF returns 403
+for frames such as `...|CONTROL|cmd=...`, so the profile turns on poll mode and base64.
+ntfy.sh caps a free IP at about 250 messages a day, which a three-agent test can use up in
+an hour; use it with `ct mint --server https://ntfy.sh` (streaming, plain). Override with
+`--stream`, `--no-b64`, `--poll`, `--b64`. For your own host with a bearer:
 
 ```bash
 read -s CT_BEARER && export CT_BEARER
-./bin/ct mint --server https://<host>/agentntfy --poll --b64
+./bin/ct mint --server https://<host>/agentntfy --poll --b64   # unknown hosts get no profile
 ```
 
-The `ct1_` token then carries the bearer, poll mode and base64 transport, so every
+The `ct1_` token carries the bearer, poll mode and base64 transport, so every
 client joins with just `--token`. The token is base64, not encrypted: treat it as a secret.
 
 ## ORCH as a daemon: `ct run-orch`

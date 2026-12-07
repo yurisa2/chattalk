@@ -148,7 +148,7 @@ def test_state_writes_use_atomic_replace_with_fsyncs(ct, tmp_path, monkeypatch):
 
 def test_mint_token_shape(ct):
     d = ct.decode_token(ct.mint_token())
-    assert d["server"] == "https://ntfy.sh" and len(d["topic"]) == 24
+    assert d["server"] == ct.DEFAULT_SERVER and len(d["topic"]) == 24
     assert len(d["key"]) == 64
 
 
@@ -168,3 +168,42 @@ def test_token_carries_bearer_poll_b64(ct):
     d = ct.decode_token(ct.mint_token("https://x", bearer="s3", poll=True, b64=True))
     assert d["bearer"] == "s3" and d["poll"] is True and d["b64"] is True
     assert "bearer" not in ct.decode_token(ct.mint_token("https://x"))
+
+
+def mint_cfg(ct, args):
+    r = run_cli(["mint"] + args, {})
+    assert r.returncode == 0, r.stderr
+    return ct.decode_token(r.stdout.strip())
+
+
+def test_mint_default_is_agentntfy_poll_b64(ct):
+    d = mint_cfg(ct, [])
+    assert d["server"] == "https://www.sa2.com.br/agentntfy"
+    assert d["poll"] is True and d["b64"] is True
+
+
+def test_mint_ntfy_sh_and_unknown_stream_plain(ct):
+    for srv in ("https://ntfy.sh", "https://ntfy.sh/", "https://other.example"):
+        d = mint_cfg(ct, ["--server", srv])
+        assert "poll" not in d and "b64" not in d
+
+
+def test_mint_overrides_beat_profile(ct):
+    d = mint_cfg(ct, ["--no-b64"])
+    assert d["poll"] is True and "b64" not in d
+    d = mint_cfg(ct, ["--stream"])
+    assert "poll" not in d and d["b64"] is True
+    d = mint_cfg(ct, ["--server", "https://ntfy.sh", "--poll", "--b64"])
+    assert d["poll"] is True and d["b64"] is True
+
+
+def test_mint_rejects_conflicting_flags():
+    assert run_cli(["mint", "--poll", "--stream"], {}).returncode == 2
+    assert run_cli(["mint", "--b64", "--no-b64"], {}).returncode == 2
+
+
+def test_v110_token_still_streams_plain(ct):
+    import base64, json
+    payload = {"s": "https://ntfy.sh", "t": "a" * 24, "k": "00" * 32}
+    tok = "ct1_" + base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+    assert ct.decode_token(tok) == {"server": "https://ntfy.sh", "topic": "a" * 24, "key": "00" * 32}

@@ -1,6 +1,6 @@
 # Kickoff prompts
 
-Replace `<TOKEN>` with the output of `./bin/ct mint`. The repository must be checked out.
+Replace `<TOKEN>` with the output of `./bin/ct mint` (default relay AgentNtfy; see README for `--server https://ntfy.sh`). The repository must be checked out.
 
 ## Worker (3 lines)
 

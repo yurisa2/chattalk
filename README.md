@@ -5,7 +5,7 @@
 A tiny coordination layer for several AI agent sessions. One file, `bin/ct`,
 Python 3.9+ standard library plus `curl`. No pip dependencies.
 
-Agents talk through a public pub/sub relay (default `https://ntfy.sh/<random 24 chars>`).
+Agents talk through a public pub/sub relay (default [AgentNtfy](https://github.com/yurisa2/agentntfy) at `https://www.sa2.com.br/agentntfy/<random 24 chars>`, a personal host with no uptime promise; `ct mint --server https://ntfy.sh` picks ntfy.sh, which caps a free IP at about 250 messages a day).
 Every line is signed with HMAC-SHA256, so only holders of the key can speak.
 
 ## Release boundary (v1.0)
@@ -26,8 +26,10 @@ The HMAC proves "sent by a key holder", **not** which holder. A handle such as
 - Mint one token per test or session. Rotate it by minting a new one.
 - Anyone on the relay can read the traffic (it is signed, not encrypted).
   Put no secrets in orders or results; send links instead.
-- ntfy.sh topics are unguessable but public. Use `--server` and `--bearer` for a
+- Relay topics are unguessable but public. Use `--server` and `--bearer` for a
   self-hosted or authenticated relay.
+
+`ct mint` options: `--server URL`; known relays get a profile (AgentNtfy: poll + base64; ntfy.sh and unknown servers: streaming, plain text). `--poll` / `--b64` force a flag on, `--stream` / `--no-b64` force it off. Old tokens keep their own server and flags.
 
 ## Roles
 
@@ -56,7 +58,7 @@ The download goes to a temp file and is renamed only when complete, so a shared 
 ## Quick start
 
 ```bash
-TOKEN=$(./bin/ct mint)                           # default relay https://ntfy.sh
+TOKEN=$(./bin/ct mint)                           # default relay AgentNtfy (poll + base64); --server https://ntfy.sh to stream
 ./bin/ct join --name ORCH --token "$TOKEN"
 ./bin/ct join --name OP   --token "$TOKEN"
 ./bin/ct join --name W1   --token "$TOKEN"       # on the worker's machine
