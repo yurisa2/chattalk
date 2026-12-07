@@ -24,7 +24,13 @@ becomes `ERROR reason=exit_<n>`.
 
 ```bash
 # one file is enough; no repo or MD files needed
-gh api repos/yurisa2/chattalk/contents/bin/ct -q .content | base64 -d > ct && chmod +x ct
+# gh first; git if the gh CLI is not installed
+if command -v gh >/dev/null; then
+  gh api repos/yurisa2/chattalk/contents/bin/ct -q .content | base64 -d > ct
+else
+  git clone -q --depth 1 https://github.com/yurisa2/chattalk.git ct-src && cp ct-src/bin/ct ct && rm -r ct-src
+fi
+chmod +x ct
 ./ct join --name QWEN --token "$TOKEN" [--poll] [--bearer "$BEARER"]
 ./ct run-worker --name QWEN --agent opencode        # claude | codex | opencode
 ./ct run-worker --name X --cmd './my-agent "$CT_PROMPT"'   # any other CLI

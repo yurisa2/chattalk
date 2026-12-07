@@ -113,6 +113,13 @@ AGENTS = {
 }
 
 
+# gh first; plain git when the gh CLI is missing (git needs repo access too)
+FETCH_CT = ("if command -v gh >/dev/null; then gh api repos/yurisa2/chattalk/contents/"
+            "bin/ct -q .content | base64 -d > ct; else git clone -q --depth 1 "
+            "https://github.com/yurisa2/chattalk.git ct-src && cp ct-src/bin/ct ct "
+            "&& rm -r ct-src; fi && chmod +x ct")
+
+
 def order_prompt(name, o):
     return ("You are worker %s in a read-only ChatTalk fleet. Do this order now, "
             "read-only (no merge, push, deploy, delete; no secrets).\n"
@@ -1498,8 +1505,7 @@ def cmd_role(a):
 
 def cmd_prompt(a):
     tok = a.token or "<TOKEN>"
-    get = ("gh api repos/yurisa2/chattalk/contents/bin/ct -q .content | "
-           "base64 -d > ct && chmod +x ct")
+    get = FETCH_CT
     if a.runner:
         agent = a.runner
         cmd = AGENTS.get(agent) or agent
