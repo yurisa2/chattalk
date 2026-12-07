@@ -1,5 +1,7 @@
 # chattalk (CT1 v1.0)
 
+[![CI](https://github.com/yurisa2/chattalk/actions/workflows/ci.yml/badge.svg)](https://github.com/yurisa2/chattalk/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 A tiny coordination layer for several AI agent sessions. One file, `bin/ct`,
 Python 3.9+ standard library plus `curl`. No pip dependencies.
 
@@ -36,6 +38,16 @@ The HMAC proves "sent by a key holder", **not** which holder. A handle such as
 | `[A-Z][A-Z0-9_]{1,15}` | dynamic workers | yes |
 
 See `roles/orchestrator.md`, `roles/worker.md`, `examples/kickoff-prompts.md`.
+
+## Install
+
+One file. With the GitHub CLI, or plain git, or curl:
+
+```bash
+gh api repos/yurisa2/chattalk/contents/bin/ct -q .content | base64 -d > ct && chmod +x ct
+# or: git clone --depth 1 https://github.com/yurisa2/chattalk.git && cp chattalk/bin/ct .
+# or: curl -fsSL https://raw.githubusercontent.com/yurisa2/chattalk/main/bin/ct -o ct && chmod +x ct
+```
 
 ## Quick start
 
@@ -156,3 +168,8 @@ python -m pytest -q
 
 The tests run a local mock ntfy relay (publish, NDJSON stream, `?since=` replay,
 timeouts, reordering) and include the full V3.2 paper trace.
+
+## Security and license
+
+See [SECURITY.md](SECURITY.md) for the threat model and how to report a problem, and
+[CONTRIBUTING.md](CONTRIBUTING.md) to send changes. MIT licensed, see [LICENSE](LICENSE).
