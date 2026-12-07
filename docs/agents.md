@@ -46,7 +46,22 @@ Environment given to the command: `CT_PROMPT`, `CT_ORDER_ID`, `CT_TASK`, `CT_FOC
 - Read-only is a prompt rule, not a sandbox. Run agents with the CLI's own read-only or
   approval settings if you need enforcement.
 
+## Verified: opencode with Qwen3.8 27B
+
+Run on a local mock relay: one `VERIFY` order, answered correctly (`VERDICT=COUNT_12`, 12
+files), and a restart mid-order produced `ERROR worker_restarted` (no double launch).
+
+`opencode run` is non-interactive and **auto-rejects every permission prompt**, so
+the first try failed on `ls`. Do not use `--auto` (it approves everything). Give it a
+read-only allow-list instead, in a wrapper script used as `--cmd`:
+
+```sh
+#!/bin/sh
+export OPENCODE_CONFIG_CONTENT='{"permission":{"edit":"deny","webfetch":"deny","bash":{"*":"deny","ls *":"allow","cat *":"allow","wc *":"allow","find *":"allow"}}}'
+exec opencode run -m <provider/model> "$CT_PROMPT"
+```
+
 ## Not yet verified
 
-The presets are untested against the real `claude`, `codex` and `opencode` CLIs, and
+The `claude` and `codex` presets are untested, `--agent opencode` needs the permission setup above, and
 their non-interactive permission flags differ by version. Test one order by hand first.
