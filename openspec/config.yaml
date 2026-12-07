@@ -1,0 +1,32 @@
+schema: spec-driven
+
+context: |
+  bin/ct is ONE file: Python 3.9+ standard library plus the curl binary. Never add
+  pip runtime dependencies or split bin/ct into modules.
+  v1.x release boundary is read-only / local-draft-only: neither workers nor ORCH
+  perform external mutations; ORCH proposes actions to OP.
+  The CT1 wire format is frozen inside v1.x: changes must stay backward compatible
+  (new body keys are allowed, field order and MAC rules are not).
+  Tests never touch the network: use tests/mock_relay.py.
+  Relays seen in production: ntfy.sh (streaming, ~250 msgs/day and ~60 req/5 min per
+  IP) and AgentNtfy (poll only, WAF in front, see docs/agents.md).
+  Agents that run ct differ widely (Claude Code, Codex, opencode, small local models):
+  anything a model must do by itself is fragile; prefer behavior enforced by ct.
+
+rules:
+  proposal:
+    - State which CT1 frames, files (worker_state.json, fleet.json) or CLI flags change.
+    - State what is out of scope.
+  specs:
+    - Use SHALL/MUST and give each requirement at least one GIVEN/WHEN/THEN scenario.
+  tasks:
+    - Every behavior change has a test task, and a bug fix has a test that fails first.
+    - "End with full pytest passing locally and CI green on main."
+
+operations:
+  apply:
+    guidance:
+      - Commit and push after each completed task group.
+  archive:
+    guidance:
+      - Sync delta specs into openspec/specs before archiving.
