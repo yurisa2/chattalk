@@ -29,7 +29,9 @@ The command starts only for decision events (`CHAT`, `RESULT`, `ERROR`, `ORPHANE
 in one turn. Read them from `$CT_EVENTS_JSON` (do not call `orch-next`), act with
 `$CT_BIN orch-order` / `orch-reply` / `orch-status`, then exit. An event with
 `redelivered: true` may already be handled: run `orch-status` first. A turn is killed on
-`!halt` and after `--turn-timeout` (300 s). Run one ORCH per token.
+`!halt` and after `--turn-timeout` (300 s). One ORCH holds the fleet lease (`--lease-ttl`,
+default 60 s); a second ORCH on the token stands by, and `orch-order` then fails with
+`LEASE_HELD`: stop and tell OP.
 
 ## Rules
 

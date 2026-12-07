@@ -9,12 +9,17 @@ Defines the CT1 line every party sends and how a receiver proves and decodes it.
 ### Requirement: Frame layout
 A frame SHALL be one line `CT1|<ts>|<id>|<from>|<to>|<type>|<body>|<mac>` with exactly eight
 `|`-separated fields. `<type>` MUST be one of HELLO, JOIN_ACK, SUPERSEDE, ORDER, ACK, RESULT,
-ERROR, CANCEL, CONTROL, CHAT, REPLY, ALERT. `<to>` MAY be `*` for a broadcast.
+ERROR, CANCEL, CONTROL, CHAT, REPLY, ALERT, LEASE. `<to>` MAY be `*` for a broadcast. A receiver
+that does not know a type MUST drop the frame without other effect.
 
 #### Scenario: Wrong field count
 - **GIVEN** a line with nine `|`-separated fields
 - **WHEN** it is parsed
 - **THEN** it is rejected as `bad_shape`
+
+#### Scenario: LEASE frame
+- **WHEN** ORCH publishes `LEASE` to `*` with `orch`, `lease` and `ttl`
+- **THEN** a v1.2 receiver parses it and a v1.1 receiver drops it
 
 ### Requirement: MAC before decode
 `<mac>` SHALL be the first 16 lowercase hex characters of HMAC-SHA256 over the raw UTF-8 bytes

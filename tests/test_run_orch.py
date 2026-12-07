@@ -97,7 +97,7 @@ def test_status_is_answered_without_starting_the_model(world, ct, tmp_path):
         st["events"] = []
     marker = tmp_path / "ran"
     r = op.say("!status", wait=0)
-    orch.run_orch("touch %s" % marker, max_loops=2)
+    orch.run_orch("touch %s" % marker, max_loops=2, lease_ttl=0)
     op.poll(1)
     assert op.store.read()["says"][r["id"]]["state"] == "ORCH_CONFIRMED"
     assert not marker.exists()
@@ -108,7 +108,7 @@ def test_hello_gets_join_ack_while_no_turn_runs(world, ct):
     orch = world.node(ct.Orch, "ORCH")
     w = world.node(ct.Worker, "W1")
     w.tick()
-    orch.run_orch("true", wake_on=("RESULT",), max_loops=2)
+    orch.run_orch("true", wake_on=("RESULT",), max_loops=2, lease_ttl=0)
     assert world.relay.count("JOIN_ACK") == 1
     assert orch.store.read()["orch_turn"] is None
 
@@ -118,7 +118,7 @@ def test_second_daemon_on_same_home_exits_nonzero(world, ct):
     other = ct.Orch("ORCH", orch.home, orch.t)
     with orch.single_instance():
         with pytest.raises(ct.CtError):
-            other.run_orch("true", max_loops=1)
+            other.run_orch("true", max_loops=1, lease_ttl=0)
         r = run_cli(["run-orch", "--cmd", "true"], {"CT_HOME": orch.home})
         assert r.returncode == 6 and "already runs" in r.stderr
 
@@ -230,7 +230,7 @@ def test_restart_kills_leftover_turn_and_redelivers(world, ct, tmp_path, reaper)
         st["orch_turn"] = {"pgid": child.pid, "epoch": 0, "started": 1, "out": "x",
                            "events": [{"event": "RESULT", "oid": "A", "ts": 1}]}
     seen = tmp_path / "seen"
-    orch.run_orch("printf '%%s' \"$CT_EVENTS_JSON\" > %s" % seen, max_loops=1)
+    orch.run_orch("printf '%%s' \"$CT_EVENTS_JSON\" > %s" % seen, max_loops=1, lease_ttl=0)
     assert child.wait(timeout=5) == -signal.SIGKILL
     wait_exit(orch)
     evs = json.loads(seen.read_text())
@@ -412,4 +412,4 @@ def test_run_orch_arguments_and_preset(world, ct, monkeypatch):
 
 def test_role_text_describes_daemon_mode(ct):
     r = run_cli(["role", "orch"], {}).stdout
-    assert "run-orch" in r and "CT_EVENTS_JSON" in r and "One ORCH per token" in r
+    assert "run-orch" in r and "CT_EVENTS_JSON" in r and "LEASE_HELD" in r

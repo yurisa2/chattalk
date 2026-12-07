@@ -23,7 +23,7 @@ import sys
 import time
 
 VERSION = "1.0"
-RELEASE = "1.1.0"
+RELEASE = "1.2.0"
 CT_BIN = os.path.realpath(__file__)
 WAKE_ON = ("CHAT", "RESULT", "ERROR", "ORPHANED", "BLOCKED_DEPENDENCY",
            "WORKER_JOINED", "STALLED")
@@ -36,10 +36,13 @@ WORK_MAX = 1500
 CHAT_MAX = 3500
 CHAT_TYPES = ("CHAT", "REPLY", "ALERT")
 TYPES = frozenset("HELLO JOIN_ACK SUPERSEDE ORDER ACK RESULT ERROR CANCEL "
-                  "CONTROL CHAT REPLY ALERT".split())
+                  "CONTROL CHAT REPLY ALERT LEASE".split())
 # ntfy.sh allows ~60 requests per 5 min per IP: keep each stream open a long time
 STREAM_CHUNK = 25
 HELLO_SKEW = 120
+DEFAULT_LEASE_TTL = 60
+LEASE_TTL_MAX = 86400
+FENCED = ("JOIN_ACK", "SUPERSEDE", "ORDER", "CANCEL", "LEASE")
 MP_EXPIRY = 60
 HELLO_BACKOFF = (15, 30, 60, 60, 60)
 DISPATCHING, DISPATCHED, CLAIMED, TERMINAL = 0, 1, 2, 3
@@ -114,7 +117,7 @@ dispatch until !resume. Put no secrets in orders; share links.
 Daemon mode: ct run-orch --agent <claude|codex|opencode> | --cmd C keeps ORCH on the relay
 without a model (HELLO, ACK, RESULT, !status/!halt/!resume, stall ALERTs) and starts the
 model only for decision events, passed in CT_EVENTS_JSON (not orch-next). Call
-$CT_BIN orch-order / orch-reply / orch-status, then exit. One ORCH per token."""
+$CT_BIN orch-order / orch-reply / orch-status, then exit. One ORCH holds the fleet lease; if ct says LEASE_HELD this ORCH is on standby: stop."""
 
 AGENTS = {
     "claude": 'claude -p "$CT_PROMPT"',
@@ -670,6 +673,22 @@ class Node(object):
         raise NotImplementedError
 
 
+def fence_lease(st, body):
+    """ORCH lease fencing for workers and OP. Returns (accepted, raised): a frame
+    without `lease` counts as 0; lower than the highest seen is dropped."""
+    try:
+        lease = int(body.get("lease", 0))
+    except ValueError:
+        return False, False
+    seen = st.get("lease_seen", 0)
+    if lease < seen:
+        return False, False
+    if lease > seen:
+        st["lease_seen"] = lease
+        return True, True
+    return True, False
+
+
 def prune_seen(seen, limit=2000):
     if len(seen) > limit + 500:
         for k in sorted(seen, key=lambda x: seen[x])[:len(seen) - limit]:
@@ -691,6 +710,7 @@ class Worker(Node):
                 "halt_epoch": 0, "hello_tries": 0, "next_hello_at": 0,
                 "cursor": None, "queue": [], "pending_join_orders": [],
                 "active": None, "pending_terminal": None,
+                "lease_seen": 0, "rehello_at": None, "rehello_tries": 0,
                 "last_completed_order_id": None, "done_ids": [],
                 "outbox": [], "seen_ids": {}, "mp": {}, "notes": []}
 
@@ -708,6 +728,12 @@ class Worker(Node):
             return
         if fr.frm != "ORCH":
             return
+        if fr.type in FENCED:
+            ok, raised = fence_lease(st, fr.body)
+            if not ok:
+                return
+            if raised and st["state"] == "ACTIVE":   # a new ORCH: join it again
+                st["rehello_at"], st["rehello_tries"] = 0, 0
         if fr.type == "JOIN_ACK":
             self.on_join_ack(st, fr)
         elif fr.type == "SUPERSEDE":
@@ -723,7 +749,8 @@ class Worker(Node):
 
     def on_join_ack(self, st, fr):
         b = fr.body
-        if b.get("inst") != st["inst"] or st["state"] != "JOINING":
+        rejoin = st["state"] == "ACTIVE" and st.get("rehello_at") is not None
+        if b.get("inst") != st["inst"] or (st["state"] != "JOINING" and not rejoin):
             return
         try:
             st["gen"] = int(b["gen"])
@@ -731,6 +758,7 @@ class Worker(Node):
         except (KeyError, ValueError):
             return
         st["state"] = "ACTIVE"
+        st["rehello_at"] = None
         self.advance_epoch(st, epoch)
         pend, st["pending_join_orders"] = st["pending_join_orders"], []
         for o in pend:
@@ -807,9 +835,21 @@ class Worker(Node):
     # ---- joining ----------------------------------------------------------
     def maybe_hello(self):
         with self.store.txn() as st:
+            t = now()
+            if st["state"] == "ACTIVE" and st.get("rehello_at") is not None \
+                    and t >= st["rehello_at"]:
+                tries = st.get("rehello_tries", 0)
+                if tries >= len(HELLO_BACKOFF):
+                    st["rehello_at"] = None
+                else:
+                    st["outbox"] = [x for x in st["outbox"]
+                                    if x["wire"].split("|")[5] != "HELLO"]
+                    self.queue(st, self.frame("ORCH", "HELLO", {"inst": st["inst"]}))
+                    st["rehello_at"] = t + HELLO_BACKOFF[tries]
+                    st["rehello_tries"] = tries + 1
+                return
             if st["state"] != "JOINING":
                 return
-            t = now()
             if t < st["next_hello_at"]:
                 return
             if st["hello_tries"] >= len(HELLO_BACKOFF):
@@ -1073,7 +1113,116 @@ class Orch(Node):
                 "attempts": {}, "halt_epoch": 0, "paused": False,
                 "pending_controls": [], "control_outcomes": {},
                 "seen_ids": {}, "events": [], "mp": {}, "notes": [],
-                "orch_turn": None, "pending_wake": []}
+                "orch_turn": None, "pending_wake": [], "orch_inst": None,
+                "lease": 0, "lease_seen": 0, "lease_other": None,
+                "lease_role": None, "lease_ttl": DEFAULT_LEASE_TTL,
+                "claim_until": 0, "lease_renew_at": 0}
+
+    # ---- lease (one active ORCH per fleet) ---------------------------------
+    # lease_role: None = no lease protocol (interactive ORCH), claiming, holder,
+    # standby. Old fleet.json files lack these keys, hence .get everywhere.
+    @staticmethod
+    def other_fresh(st):
+        o = st.get("lease_other")
+        t = now()
+        return bool(o) and t - o["ttl"] <= o["ts"] <= t + HELLO_SKEW
+
+    def passive(self, st):
+        role = st.get("lease_role")
+        if role in ("claiming", "standby"):
+            return True
+        return role is None and self.other_fresh(st)
+
+    def require_lease(self, st):
+        if self.passive(st):
+            raise OrchError("another ORCH holds the lease", "LEASE_HELD")
+
+    @staticmethod
+    def lease_body(st):
+        return {"lease": st["lease"]} if st.get("lease") else {}
+
+    def start_lease(self, ttl):
+        with self.store.txn() as st:
+            st.update({"orch_inst": new_inst(), "lease": 0, "lease_role": "claiming",
+                       "lease_ttl": ttl, "claim_until": now() + ttl,
+                       "lease_renew_at": 0})
+            st["pending_controls"] = []        # built under an older lease
+
+    def stand_by(self, st):
+        st["lease_role"] = "standby"
+        st["lease"] = 0
+        st["pending_controls"] = []
+
+    def take_lease(self, st, takeover):
+        t, ttl = now(), st["lease_ttl"]
+        epoch = st.get("lease_seen", 0) + 1
+        st["lease"] = st["lease_seen"] = epoch
+        st["lease_role"] = "holder"
+        st["lease_renew_at"] = t + max(ttl / 3.0, 1)
+        self.queue(st, self.lease_frame(st))
+        if takeover:
+            self.queue(st, make_frame(self.key, "ORCH", "OP", "ALERT", {
+                "lease": epoch, "text": "ORCH took over, lease %d. Orders of the "
+                "previous ORCH are unknown; check them." % epoch},
+                fid="TK-%d-%s" % (epoch, st["orch_inst"][-4:])))
+
+    def lease_frame(self, st):
+        return make_frame(self.key, "ORCH", "*", "LEASE", {
+            "orch": st["orch_inst"], "lease": st["lease"], "ttl": st["lease_ttl"]})
+
+    def lease_tick(self):
+        with self.store.txn() as st:
+            role, t = st.get("lease_role"), now()
+            if role == "claiming":
+                if self.other_fresh(st):
+                    self.stand_by(st)
+                elif t >= st["claim_until"]:
+                    self.take_lease(st, False)
+            elif role == "standby":
+                if not self.other_fresh(st):
+                    self.take_lease(st, True)
+            elif role == "holder" and t >= st["lease_renew_at"]:
+                self.queue(st, self.lease_frame(st))
+                st["lease_renew_at"] = t + max(st["lease_ttl"] / 3.0, 1)
+        self.flush()
+
+    def lease_wait(self):
+        """Seconds the daemon may block in poll before the lease needs a tick."""
+        st = self.store.read()
+        role, t = st.get("lease_role"), now()
+        if role == "claiming":
+            d = st["claim_until"] - t
+        elif role == "holder":
+            d = st["lease_renew_at"] - t
+        elif role == "standby" and st.get("lease_other"):
+            d = st["lease_other"]["ts"] + st["lease_other"]["ttl"] - t
+        else:
+            d = STREAM_CHUNK
+        return min(STREAM_CHUNK, max(1, int(d) + 1))
+
+    def on_lease(self, st, fr):
+        b, t = fr.body, now()
+        try:
+            epoch, ttl, other = int(b["lease"]), int(b.get("ttl", 0)), b["orch"]
+        except (KeyError, ValueError):
+            return
+        if not INST_RE.match(other) or other == st.get("orch_inst") \
+                or epoch < 0 or fr.ts > t + HELLO_SKEW:
+            return
+        ttl = min(max(ttl, 1), LEASE_TTL_MAX)
+        st["lease_seen"] = max(st.get("lease_seen", 0), epoch)
+        o = st.get("lease_other")
+        if not o or (epoch, fr.ts) >= (o["epoch"], o["ts"]):
+            st["lease_other"] = {"orch": other, "epoch": epoch, "ts": fr.ts,
+                                 "ttl": ttl}
+        role = st.get("lease_role")
+        if fr.ts < t - ttl:                      # a replayed, expired lease
+            return
+        if role == "claiming":
+            self.stand_by(st)
+        elif role == "holder" and (epoch > st["lease"] or (
+                epoch == st["lease"] and other < st["orch_inst"])):
+            self.stand_by(st)
 
     # ---- helpers ------------------------------------------------------------
     def emit(self, st, event, **kw):
@@ -1100,7 +1249,7 @@ class Orch(Node):
         att["wire"] = make_frame(self.key, "ORCH", att["worker"], "ORDER", {
             "task": att["task"], "focus": att["focus"],
             "target_inst": w["inst"], "target_gen": w["gen"],
-            "halt_epoch": st["halt_epoch"]}, fid=att["id"])
+            "halt_epoch": st["halt_epoch"], **self.lease_body(st)}, fid=att["id"])
         return True
 
     # ---- dependencies ---------------------------------------------------------
@@ -1161,6 +1310,7 @@ class Orch(Node):
         oid = oid or "o" + secrets.token_hex(4)
         deps = list(deps)
         with self.store.txn() as st:
+            self.require_lease(st)
             if not ID_RE.match(oid) or oid in st["attempts"]:
                 raise OrchError("bad or duplicate order id", "BAD_ID")
             if st["paused"]:
@@ -1216,6 +1366,8 @@ class Orch(Node):
 
     def flush(self):
         # Controls first (CANCEL ALL, JOIN_ACK, replies), then dispatches.
+        if self.passive(self.store.read()):
+            return True                      # standby: send nothing
         if not Node.flush(self):
             return False
         return self.dispatch_pending()
@@ -1227,7 +1379,11 @@ class Orch(Node):
                 self.emit(st, "multipart_incomplete", key=k)
 
     def handle(self, st, fr):
-        if fr.frm == "ORCH":
+        if fr.type == "LEASE":
+            if fr.frm == "ORCH":
+                self.on_lease(st, fr)
+            return
+        if fr.frm == "ORCH" or self.passive(st):
             return
         if fr.type == "CONTROL":
             if fr.frm == "OP" and fr.to == "ORCH":
@@ -1274,12 +1430,13 @@ class Orch(Node):
                             and not att.get("held"):
                         self.terminate(st, att, "ORPHANED")
                         self.emit(st, "ORPHANED", oid=att["id"], worker=name)
-                self.queue(st, self.frame(name, "SUPERSEDE", {
-                    "inst": cur["inst"], "gen": gen}))
+                self.queue(st, self.frame(name, "SUPERSEDE", dict({
+                    "inst": cur["inst"], "gen": gen}, **self.lease_body(st))))
             st["workers"][name] = {"inst": inst, "gen": gen, "joined": int(t)}
             self.emit(st, "WORKER_JOINED", worker=name, gen=gen)
-        self.queue(st, self.frame(name, "JOIN_ACK", {
-            "inst": inst, "gen": gen, "halt_epoch": st["halt_epoch"]}))
+        self.queue(st, self.frame(name, "JOIN_ACK", dict({
+            "inst": inst, "gen": gen, "halt_epoch": st["halt_epoch"]},
+            **self.lease_body(st))))
         self.eval_deps(st)
 
     def match_attempt(self, st, fr):
@@ -1316,6 +1473,7 @@ class Orch(Node):
     # ---- operator control --------------------------------------------------------------
     def reply_frame(self, st, hid, text, extra=None):
         body = {"re": hid, "halt_epoch": st["halt_epoch"], "text": text[:1000]}
+        body.update(self.lease_body(st))
         body.update(extra or {})
         return make_frame(self.key, "ORCH", "OP", "REPLY", body, fid="R-" + hid)
 
@@ -1341,7 +1499,8 @@ class Orch(Node):
                 if att["state"] < TERMINAL:
                     self.terminate(st, att, "CANCELLED")
             self.queue(st, make_frame(self.key, "ORCH", "*", "CANCEL", {
-                "scope": "ALL", "halt_epoch": st["halt_epoch"]}))
+                "scope": "ALL", "halt_epoch": st["halt_epoch"],
+                **self.lease_body(st)}))
             text = "halted halt_epoch=%d" % st["halt_epoch"]
         elif cmd == "resume":
             st["paused"] = False
@@ -1374,10 +1533,13 @@ class Orch(Node):
 
     def reply(self, re_id, text, alert=False):
         with self.store.txn() as st:
+            self.require_lease(st)
+            extra = {"re": re_id}
+            extra.update(self.lease_body(st))
             wires = build_text_frames(
                 self.key, "ORCH", "OP", "ALERT" if alert else "REPLY", text,
                 "A-" + re_id if alert else "T-" + re_id + "-" + new_id()[:4],
-                {"re": re_id})
+                extra)
             for w in wires:
                 self.queue(st, w)
         self.flush()
@@ -1386,7 +1548,7 @@ class Orch(Node):
         """One-shot stall check. Returns the stalls reported by this call."""
         found = []
         with self.store.txn() as st:
-            if st["paused"]:
+            if st["paused"] or self.passive(st):
                 return found
             t = now()
             for att in st["attempts"].values():
@@ -1408,9 +1570,10 @@ class Orch(Node):
                           kind=kind, age=age)
                 self.queue(st, make_frame(
                     self.key, "ORCH", "OP", "ALERT",
-                    {"oid": att["id"], "worker": att["worker"], "kind": kind,
-                     "age": age, "text": "stalled %s %s %ds" % (
-                         att["worker"], kind, age)}, fid="S-" + new_id()))
+                    dict({"oid": att["id"], "worker": att["worker"], "kind": kind,
+                          "age": age, "text": "stalled %s %s %ds" % (
+                              att["worker"], kind, age)}, **self.lease_body(st)),
+                    fid="S-" + new_id()))
                 found.append({"oid": att["id"], "worker": att["worker"],
                               "kind": kind, "age": age})
         self.flush()
@@ -1422,6 +1585,7 @@ class Orch(Node):
 
     def next_event(self, timeout=30):
         deadline = time.time() + timeout
+        self.require_lease(self.store.read())
         self.recover()
         while True:
             with self.store.txn() as st:
@@ -1566,11 +1730,13 @@ class Orch(Node):
 
     def orch_cycle(self, cmd, wake_on=WAKE_ON, turn_timeout=300,
                    ack_after=600, result_after=1800):
+        self.lease_tick()
         self.route_events(wake_on)
         self.supervise_turn(turn_timeout)
         self.watch(ack_after, result_after)       # also flushes
         self.route_events(wake_on)
-        self.maybe_start_turn(cmd)
+        if not self.passive(self.store.read()):
+            self.maybe_start_turn(cmd)
 
     def wake_ready(self):
         st = self.store.read()
@@ -1582,10 +1748,11 @@ class Orch(Node):
                               or (proc is not None and proc.poll() is not None)))
 
     def run_orch(self, cmd, wake_on=WAKE_ON, turn_timeout=300, ack_after=600,
-                 result_after=1800, max_loops=None):
+                 result_after=1800, max_loops=None, lease_ttl=DEFAULT_LEASE_TTL):
         self.proc = None
         with self.single_instance():
             self.recover_turn()
+            self.start_lease(lease_ttl)
             self.recover()
             loops = 0
             while True:
@@ -1593,7 +1760,7 @@ class Orch(Node):
                 self.orch_cycle(cmd, wake_on, turn_timeout, ack_after, result_after)
                 if max_loops is not None and loops >= max_loops:
                     return 0
-                self.poll(STREAM_CHUNK, until=self.wake_ready)
+                self.poll(self.lease_wait(), until=self.wake_ready)
                 self.flush()
 
 
@@ -1612,7 +1779,11 @@ class Op(Node):
                 "notes": [], "outbox": []}
 
     def handle(self, st, fr):
-        if fr.to != self.name or fr.frm != "ORCH" or fr.type not in ("REPLY", "ALERT"):
+        if fr.frm != "ORCH" or fr.type not in ("REPLY", "ALERT", "LEASE"):
+            return
+        if fr.type != "LEASE" and fr.to != self.name:
+            return
+        if not fence_lease(st, fr.body)[0] or fr.type == "LEASE":
             return
         r = mp_add(st["mp"], fr, now())
         if not r:
@@ -1817,9 +1988,11 @@ def cmd_run_orch(a):
     wake = tuple(x for x in a.wake_on.split(",") if x)
     if not wake:
         raise CtError("--wake-on needs at least one event type")
+    if not 3 <= a.lease_ttl <= LEASE_TTL_MAX:
+        raise CtError("--lease-ttl must be 3..%d" % LEASE_TTL_MAX)
     o = Orch("ORCH")
     return o.run_orch(a.cmd or AGENTS[a.agent], wake, a.turn_timeout,
-                      a.ack_after, a.result_after)
+                      a.ack_after, a.result_after, lease_ttl=a.lease_ttl)
 
 
 def cmd_orch_reply(a):
@@ -1853,7 +2026,9 @@ def cmd_orch_status(a):
             d["age"] = age
         atts[k] = d
     out({"text": Orch.status_text(st), "workers": st["workers"],
-         "attempts": atts})
+         "attempts": atts, "lease": {"role": st.get("lease_role"),
+                                     "epoch": st.get("lease", 0),
+                                     "orch": st.get("orch_inst")}})
     return 0
 
 
@@ -1947,6 +2122,8 @@ def build_parser():
     s.add_argument("--wake-on", default=",".join(WAKE_ON))
     s.add_argument("--ack-after", type=int, default=600)
     s.add_argument("--result-after", type=int, default=1800)
+    s.add_argument("--lease-ttl", type=int, default=DEFAULT_LEASE_TTL,
+                   help="ORCH lease seconds (3..%d); raise on ntfy.sh" % LEASE_TTL_MAX)
     s.set_defaults(fn=cmd_run_orch)
     s = sub.add_parser("orch-reply")
     s.add_argument("--re", required=True)
