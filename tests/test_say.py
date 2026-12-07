@@ -149,3 +149,21 @@ def test_mint_token_shape(ct):
     d = ct.decode_token(ct.mint_token())
     assert d["server"] == "https://ntfy.sh" and len(d["topic"]) == 24
     assert len(d["key"]) == 64
+
+
+def test_b64_transport_roundtrip_hides_frame_text(world, ct):
+    orch = world.node(ct.Orch, "ORCH")
+    op = world.node(ct.Op, "OP")
+    orch.t.b64 = op.t.b64 = True
+    r = op.say("!status", retry_id="HB", wait=0)
+    assert r["state"] == "RELAY_ACCEPTED"
+    assert all(m[2].startswith("B64:") and "|" not in m[2] for m in world.relay.msgs)
+    world.cycle(orch)
+    world.cycle(op)
+    assert op.store.read()["says"]["HB"]["state"] == "ORCH_CONFIRMED"
+
+
+def test_token_carries_bearer_poll_b64(ct):
+    d = ct.decode_token(ct.mint_token("https://x", bearer="s3", poll=True, b64=True))
+    assert d["bearer"] == "s3" and d["poll"] is True and d["b64"] is True
+    assert "bearer" not in ct.decode_token(ct.mint_token("https://x"))

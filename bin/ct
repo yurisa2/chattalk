@@ -371,12 +371,16 @@ def load_config(home):
         return json.loads(f.read().decode("utf-8"))
 
 
-def mint_token(server="https://ntfy.sh", bearer=None):
+def mint_token(server="https://ntfy.sh", bearer=None, poll=False, b64=False):
     alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
     topic = "".join(secrets.choice(alphabet) for _ in range(24))
     payload = {"s": server.rstrip("/"), "t": topic, "k": secrets.token_hex(32)}
     if bearer:
         payload["b"] = bearer
+    if poll:
+        payload["p"] = 1
+    if b64:
+        payload["e"] = 1
     return "ct1_" + base64.urlsafe_b64encode(
         json.dumps(payload, sort_keys=True).encode()).decode().rstrip("=")
 
@@ -392,6 +396,10 @@ def decode_token(tok):
         out = {"server": d["s"], "topic": d["t"], "key": d["k"]}
         if d.get("b"):
             out["bearer"] = d["b"]
+        if d.get("p"):
+            out["poll"] = True
+        if d.get("e"):
+            out["b64"] = True
         return out
     except Exception:
         raise CtError("bad token")
@@ -406,8 +414,10 @@ class Transport(object):
     max_retry_after = 60
     max_429_retries = 3
 
-    def __init__(self, server, topic, bearer=None, home=None, poll=False):
+    def __init__(self, server, topic, bearer=None, home=None, poll=False,
+                 b64=False):
         self.poll_mode = bool(poll)
+        self.b64 = bool(b64)   # hide frame text from relay-side WAF filters
         self.url = "%s/%s" % (server.rstrip("/"), topic)
         self.hdr = []
         if bearer:
@@ -416,6 +426,8 @@ class Transport(object):
             self.hdr = ["-H", "@" + hp]
 
     def publish(self, line):
+        if self.b64:
+            line = "B64:" + base64.urlsafe_b64encode(line.encode("utf-8")).decode()
         tries = 0
         while True:
             code, retry_after = self._post(line)
@@ -470,7 +482,14 @@ class Transport(object):
                 except ValueError:
                     continue
                 if m.get("event") == "message":
-                    yield m.get("id"), m.get("message", "")
+                    msg = m.get("message", "")
+                    if msg.startswith("B64:"):
+                        try:
+                            msg = base64.urlsafe_b64decode(
+                                msg[4:].encode()).decode("utf-8")
+                        except (ValueError, UnicodeDecodeError):
+                            continue
+                    yield m.get("id"), msg
         finally:
             if p.poll() is None:
                 p.kill()
@@ -492,7 +511,8 @@ class Node(object):
         self.key = bytes.fromhex(self.cfg["key"])
         self.t = transport or Transport(self.cfg["server"], self.cfg["topic"],
                                         self.cfg.get("bearer"), self.home,
-                                        self.cfg.get("poll", False))
+                                        self.cfg.get("poll", False),
+                                        self.cfg.get("b64", False))
         self.store = Store(self.home, self.STATE_FILE, self.default_state)
 
     def default_state(self):
@@ -1347,7 +1367,8 @@ def out(obj):
 
 
 def cmd_mint(a):
-    print(mint_token(a.server, os.environ.get("CT_BEARER")))
+    print(mint_token(a.server, os.environ.get("CT_BEARER"), a.poll,
+                     a.b64))
     return 0
 
 
@@ -1490,6 +1511,10 @@ def build_parser():
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("mint")
     s.add_argument("--server", default="https://ntfy.sh")
+    s.add_argument("--poll", action="store_true",
+                   help="embed poll mode for relays without streaming")
+    s.add_argument("--b64", action="store_true",
+                   help="base64 each line on the relay (for WAF-filtered relays)")
     s.set_defaults(fn=cmd_mint)
     s = sub.add_parser("join")
     s.add_argument("--name", required=True)
