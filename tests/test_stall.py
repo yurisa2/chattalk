@@ -147,3 +147,11 @@ def test_watch_cli(world, ct, clock, monkeypatch, capsys):
     assert ct.main(["watch", "--ack-after", "10"]) == 0
     d = json.loads(capsys.readouterr().out)
     assert d["stalled"][0]["oid"] == "A"
+
+
+def test_subcommand_names_are_unique(ct):
+    import re
+    src = open(ct.CT_PATH if hasattr(ct, "CT_PATH") else __file__.replace(
+        "tests/test_stall.py", "bin/ct")).read()
+    names = re.findall(r'sub\.add_parser\("([a-z-]+)"', src)
+    assert len(names) == len(set(names))      # Python 3.12 rejects duplicates

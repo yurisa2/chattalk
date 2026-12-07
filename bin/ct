@@ -1706,10 +1706,6 @@ def build_parser():
     s.add_argument("--ack-after", type=int, default=600)
     s.add_argument("--result-after", type=int, default=1800)
     s.set_defaults(fn=cmd_watch)
-    s = sub.add_parser("watch", help="ORCH: report stalled orders once (STALLED + ALERT)")
-    s.add_argument("--ack-after", type=int, default=600)
-    s.add_argument("--result-after", type=int, default=1800)
-    s.set_defaults(fn=cmd_watch)
     s = sub.add_parser("orch-status")
     s.set_defaults(fn=cmd_orch_status)
     return p
