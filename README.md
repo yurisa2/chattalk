@@ -59,7 +59,7 @@ are set; print `VERDICT=<V> LINK=<url>` as the last line for a custom verdict):
 ./bin/ct run-worker --name W1 --cmd './check.sh'
 ```
 
-Options on `join`: `--server URL`, `--bearer TOKEN`, `--poll` (for relays without streaming, such as [AgentNtfy](https://github.com/yurisa2/agentntfy)). `CT_HOME` overrides the
+Options on `join`: `--server URL`, `--bearer TOKEN` (or env `CT_BEARER`; `CT_BEARER=... ct mint --server URL` embeds it in the token), `--poll` (for relays without streaming, such as [AgentNtfy](https://github.com/yurisa2/agentntfy)). `CT_HOME` overrides the
 runtime directory (default `/tmp/ct-<HANDLE>`).
 
 ## Any agent, no repo or MD files needed
