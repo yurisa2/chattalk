@@ -84,6 +84,43 @@ class NoActive(CtError):
     code = "NO_ACTIVE"
 
 
+ROLE_WORKER = """ROLE: worker (read-only). You do read-only work for ORCH. Never merge, push,
+deploy, delete, or change anything outside your own scratch folder. Put no secrets
+in any field. Finish every order by reporting through ct, never only in chat:
+  ct done  --name <NAME> --verdict <OK|MERGE|FIX_FIRST|...> --link <url> --note "<short>"
+  ct error --name <NAME> --reason "<short>"
+If done/error fails to publish, run: ct flush --name <NAME>
+Loop: ct next --name <NAME> --timeout 120 -> do the order -> ct done/error -> ct next.
+ct next exits: 0 order (JSON), 2 nothing yet, 3 handoff uncertain (use --resume-active
+or --abandon-active), 4 superseded (stop), 5 join failed.
+Default pass verdicts: DONE, MERGE, OK. Any other verdict blocks dependent orders."""
+
+ROLE_ORCH = """ROLE: ORCH (read-only). You coordinate workers and propose actions to OP; you never
+merge, push, deploy or delete. Loop: ct orch-next --timeout 60 prints one JSON event
+(WORKER_JOINED, RESULT, ERROR, ORPHANED, BLOCKED_DEPENDENCY, CHAT, stale_control).
+Dispatch: ct orch-order --to W --task VERIFY --focus "<what>" [--id X] [--after A,B]
+[--unblock-on DONE,MERGE,OK] [--retry-of X]. Answer chat: ct orch-reply --re <id> "<text>".
+Status: ct orch-status. Verify a result yourself before relaying it. A worker silent
+10 minutes after an order: tell OP and re-send with --retry-of. After !halt do not
+dispatch until !resume. Put no secrets in orders; share links."""
+
+AGENTS = {
+    "claude": 'claude -p "$CT_PROMPT"',
+    "codex": 'codex exec "$CT_PROMPT"',
+    "opencode": 'opencode run "$CT_PROMPT"',
+}
+
+
+def order_prompt(name, o):
+    return ("You are worker %s in a read-only ChatTalk fleet. Do this order now, "
+            "read-only (no merge, push, deploy, delete; no secrets).\n"
+            "Task: %s\nFocus: %s\nOrder id: %s\n"
+            "When finished, make your LAST output line exactly: "
+            "VERDICT=<OK|MERGE|FIX_FIRST|...> LINK=<url or none>\n"
+            "Put any longer findings in a GitHub comment or file and link it."
+            % (name, o["task"], o["focus"], o["oid"]))
+
+
 # --------------------------------------------------------------------------
 # Wire codec
 # --------------------------------------------------------------------------
@@ -836,7 +873,8 @@ class Worker(Node):
         env.update({"CT_ORDER_ID": o["oid"], "CT_TASK": o["task"],
                     "CT_FOCUS": o["focus"], "CT_NAME": self.name,
                     "CT_HALT_EPOCH": str(o["halt_epoch"]),
-                    "CT_ORDER_JSON": json.dumps(o, sort_keys=True)})
+                    "CT_ORDER_JSON": json.dumps(o, sort_keys=True),
+                    "CT_PROMPT": order_prompt(self.name, o)})
         try:
             with open(outp, "wb") as fo:
                 self.proc = subprocess.Popen(["/bin/sh", "-c", cmd], env=env,
@@ -1369,7 +1407,33 @@ def cmd_flush(a):
 
 def cmd_run_worker(a):
     w = Worker(a.name)
-    return w.run_worker(a.cmd)
+    return w.run_worker(a.cmd or AGENTS[a.agent])
+
+
+def cmd_role(a):
+    sys.stdout.write((ROLE_WORKER if a.which == "worker" else ROLE_ORCH) + "\n")
+    return 0
+
+
+def cmd_prompt(a):
+    tok = a.token or "<TOKEN>"
+    get = ("gh api repos/yurisa2/chattalk/contents/bin/ct -q .content | "
+           "base64 -d > ct && chmod +x ct")
+    if a.runner:
+        agent = a.runner
+        cmd = AGENTS.get(agent) or agent
+        print("Run these in a shell (keep it alive with tmux or systemd):\n"
+              "%s\n./ct join --name %s --token %s%s\n"
+              "./ct run-worker --name %s --cmd '%s'"
+              % (get, a.name, tok, " --poll" if a.poll else "", a.name, cmd))
+    else:
+        print("You are worker %s in a read-only ChatTalk test. Run: %s\n"
+              "Run: ./ct join --name %s --token %s%s ; then run ./ct role worker and obey it.\n"
+              "Loop forever: ./ct next --name %s --timeout 120 -> do the order read-only -> "
+              "answer ONLY with ./ct done / ./ct error (a chat reply does not count) -> "
+              "./ct next again. Never stop to talk to me."
+              % (a.name, get, a.name, tok, " --poll" if a.poll else "", a.name))
+    return 0
 
 
 def cmd_say(a):
@@ -1450,8 +1514,21 @@ def build_parser():
     s.set_defaults(fn=cmd_flush)
     s = sub.add_parser("run-worker")
     s.add_argument("--name", required=True)
-    s.add_argument("--cmd", required=True)
+    g = s.add_mutually_exclusive_group(required=True)
+    g.add_argument("--cmd")
+    g.add_argument("--agent", choices=sorted(AGENTS),
+                   help="preset: runs the agent CLI once per order")
     s.set_defaults(fn=cmd_run_worker)
+    s = sub.add_parser("role")
+    s.add_argument("which", choices=["worker", "orch"])
+    s.set_defaults(fn=cmd_role)
+    s = sub.add_parser("prompt")
+    s.add_argument("--name", required=True)
+    s.add_argument("--token")
+    s.add_argument("--poll", action="store_true")
+    s.add_argument("--runner", help="claude|codex|opencode|<any command>: print a "
+                   "run-worker setup instead of an interactive prompt")
+    s.set_defaults(fn=cmd_prompt)
     s = sub.add_parser("say")
     s.add_argument("--name", default="OP")
     s.add_argument("--retry-id")

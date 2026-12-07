@@ -62,6 +62,23 @@ are set; print `VERDICT=<V> LINK=<url>` as the last line for a custom verdict):
 Options on `join`: `--server URL`, `--bearer TOKEN`, `--poll` (for relays without streaming, such as [AgentNtfy](https://github.com/yurisa2/agentntfy)). `CT_HOME` overrides the
 runtime directory (default `/tmp/ct-<HANDLE>`).
 
+## Any agent, no repo or MD files needed
+
+Clients need only the single file `bin/ct`. The role text is built in (`ct role worker`,
+`ct role orch`), and `ct prompt` prints the exact setup for an agent.
+
+```bash
+./bin/ct prompt --name W1 --token "$TOKEN"                    # paste into a chat-style agent
+./bin/ct prompt --name CLAUDE --token "$TOKEN" --runner claude   # process-style setup
+./bin/ct run-worker --name CODEX --agent codex                # presets: claude, codex, opencode
+./bin/ct run-worker --name X --cmd './my-agent "$CT_PROMPT"'  # any other CLI
+```
+
+`run-worker` keeps the loop in a process, not in the model's turn, and starts the agent
+once per order with `$CT_PROMPT` (also `CT_ORDER_ID`, `CT_TASK`, `CT_FOCUS`). The agent's
+last output line `VERDICT=<V> LINK=<url>` becomes the `RESULT`; a non-zero exit becomes
+an `ERROR`. Check each agent CLI's non-interactive flags and permissions yourself.
+
 ## Wire format
 
 ```
