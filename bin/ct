@@ -362,7 +362,8 @@ class Transport(object):
     max_retry_after = 60
     max_429_retries = 3
 
-    def __init__(self, server, topic, bearer=None, home=None):
+    def __init__(self, server, topic, bearer=None, home=None, poll=False):
+        self.poll_mode = bool(poll)
         self.url = "%s/%s" % (server.rstrip("/"), topic)
         self.hdr = []
         if bearer:
@@ -446,7 +447,8 @@ class Node(object):
         self.cfg = load_config(self.home)
         self.key = bytes.fromhex(self.cfg["key"])
         self.t = transport or Transport(self.cfg["server"], self.cfg["topic"],
-                                        self.cfg.get("bearer"), self.home)
+                                        self.cfg.get("bearer"), self.home,
+                                        self.cfg.get("poll", False))
         self.store = Store(self.home, self.STATE_FILE, self.default_state)
 
     def default_state(self):
@@ -504,7 +506,7 @@ class Node(object):
             gen.close()
         self.housekeeping()
         if n == 0 and time.time() - t0 < 0.5:
-            _sleep(0.3)
+            _sleep(2.0 if self.t.poll_mode else 0.3)
         return n
 
     def handle(self, st, fr):
@@ -1313,6 +1315,8 @@ def cmd_join(a):
         cfg["server"] = a.server.rstrip("/")
     if a.bearer:
         cfg["bearer"] = a.bearer
+    if a.poll:
+        cfg["poll"] = True
     write_config(home, cfg)
     if a.name == "ORCH":
         n = Orch(a.name, home)
@@ -1421,6 +1425,8 @@ def build_parser():
     s.add_argument("--token", required=True)
     s.add_argument("--server")
     s.add_argument("--bearer")
+    s.add_argument("--poll", action="store_true",
+                   help="relay has no streaming (e.g. AgentNtfy): poll with ?poll=1")
     s.set_defaults(fn=cmd_join)
     s = sub.add_parser("next")
     s.add_argument("--name", required=True)
