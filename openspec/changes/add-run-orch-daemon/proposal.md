@@ -26,6 +26,17 @@ waits on a prompt, `HELLO` goes unanswered, OP's `!status` / `!halt` / `!resume`
 - `fleet.json` gains `orch_turn` (running turn: pgid, events, epoch, started) and
   `pending_wake` (events waiting for the next turn).
 - The built-in `ct role orch` text and `docs/agents.md` describe daemon mode.
+- **Multi-user, shared install.** Several clients (different OS users, handles and fleets)
+  already run one `ct` from a common location, so:
+  - the default runtime directory becomes per user and per fleet:
+    `${XDG_RUNTIME_DIR:-/tmp}/ct-<uid>/<fleet>/<HANDLE>`, where `<fleet>` is the first 12 hex
+    of SHA-256 of the relay URL and topic; an existing legacy `/tmp/ct-<HANDLE>` that the user
+    owns is still used, so current setups keep working;
+  - `ct` never writes next to itself or into a shared `/tmp` path (the bearer header file
+    moves into the runtime directory);
+  - one shared `bin/ct` can serve every user at once, and `CT_BIN` always points at it;
+  - a safe shared install: `ct --version`, and an install step that downloads to a temp file
+    and renames it into place, so a user never runs a half-written file.
 - No new frame types and no wire-format change. Workers are unchanged.
 
 ## Depends on
@@ -36,6 +47,8 @@ waits on a prompt, `HELLO` goes unanswered, OP's `!status` / `!halt` / `!resume`
 
 - The daemon acting on decisions itself (ORCH still proposes, OP decides).
 - Running more than one `run-orch` per runtime directory (the second one exits).
+- Stopping two ORCH processes on *different* machines or users from serving one token. That
+  needs an ORCH lease on the wire; this change only documents "one ORCH per token".
 - Streaming partial LLM output to OP.
 
 ## Capabilities
@@ -44,4 +57,5 @@ waits on a prompt, `HELLO` goes unanswered, OP's `!status` / `!halt` / `!resume`
 - `orch-runner`: the ORCH daemon, its wake rules and turn control.
 
 ### Modified Capabilities
-- none (it reuses `attempts`, `halt-resume` and `stall-watch` as specified)
+- `runtime-state`: per-user, per-fleet default runtime directory; no writes outside it.
+- `agent-runner`: shared install (`--version`, atomic install) and `CT_BIN` for shared use.

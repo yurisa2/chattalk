@@ -52,3 +52,21 @@ decisions; a halt or a hung model can never silence the relay.
 - Killing a turn mid-`orch-order` is safe: `create_order` is one locked write, so the order
   either exists or not.
 - A slow model delays decisions but never protocol replies.
+
+## Multi-user decisions
+
+9. **Runtime path.** `${XDG_RUNTIME_DIR:-/tmp}/ct-<uid>/<fleet>/<HANDLE>`. The uid level stops
+   users from colliding in a shared `/tmp`; the fleet level (hash of server + topic, not the
+   key) stops two fleets of one user from sharing `fleet.json`. `XDG_RUNTIME_DIR` is already
+   per user and `0700` where it exists. *Alternative:* `~/.local/state/ct`; rejected because
+   state should not outlive a reboot by default and home may be on slow network storage.
+10. **Back compatibility.** `CT_HOME` still wins. A legacy `/tmp/ct-<HANDLE>` is used only if
+    no new-style directory exists and it passes the owner, mode and symlink checks. `join`
+    always creates the new style.
+11. **Shared file.** `bin/ct` never writes next to itself. `Transport` writes `bearer.hdr`
+    into the runtime directory only (today it can fall back to `/tmp`). `CT_BIN` is
+    `os.path.realpath(sys.argv[0])`. Install line: download to `ct.tmp.$$` in the target
+    directory, `chmod +x`, then `mv -f` (atomic on one filesystem).
+12. **Out of scope: two ORCHs on one token.** Two ORCH processes on different users or
+    machines would both answer HELLO. Docs say "one ORCH per token"; a wire-level lease is a
+    later change.

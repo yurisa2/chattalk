@@ -26,11 +26,23 @@
 - [ ] 2.4 Stall integration: a stalled order raises one ALERT and wakes the model with
   `STALLED`. Test with a fake clock.
 
-## 3. CLI and docs
+## 3. Multi-user
 
-- [ ] 3.1 Add `ct run-orch` (`--cmd`/`--agent`, `--turn-timeout`, `--wake-on`, `--ack-after`,
+- [ ] 3.1 Per-user, per-fleet default runtime directory with the legacy fallback. Tests: two
+  fake uids (monkeypatched `os.getuid` and `CT_HOME` unset under a temp `XDG_RUNTIME_DIR`)
+  with the same handle get different directories; two topics get different directories; a
+  valid legacy `/tmp/ct-<HANDLE>` is still used.
+- [ ] 3.2 No writes outside the runtime directory: move `bearer.hdr` there; run every CLI
+  test with `bin/ct` copied to a read-only directory. Test: nothing new appears next to `ct`.
+- [ ] 3.3 `ct --version`, `CT_BIN` in child envs, and the temp-then-rename install line in
+  `ct prompt`, README and docs. Tests: `--version` output; `CT_BIN` is an absolute path;
+  the printed install line contains the rename step.
+
+## 4. CLI and docs
+
+- [ ] 4.1 Add `ct run-orch` (`--cmd`/`--agent`, `--turn-timeout`, `--wake-on`, `--ack-after`,
   `--result-after`). Test: argument parsing and the preset command.
-- [ ] 3.2 Update `ct role orch`, `roles/orchestrator.md`, `README.md` and `docs/agents.md` with
-  daemon mode.
-- [ ] 3.3 All tests live in `tests/test_run_orch.py` with the `world` fixture and the mock relay.
+- [ ] 4.2 Update `ct role orch`, `roles/orchestrator.md`, `README.md` and `docs/agents.md` with
+  daemon mode, multi-user install and "one ORCH per token".
+- [ ] 4.3 All tests live in `tests/test_run_orch.py` with the `world` fixture and the mock relay.
   Full `python -m pytest -q` passes locally; CI green on main.
