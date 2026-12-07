@@ -90,7 +90,12 @@ runtime directory (default `${XDG_RUNTIME_DIR:-/tmp}/ct-<uid>/<fleet>/<HANDLE>`,
 24/7 without a model: HELLO, ACK, RESULT, `!status`/`!halt`/`!resume` and stall alerts are
 handled in Python. The command starts only for decision events, with `CT_EVENTS_JSON` and
 `CT_BIN` set. Options: `--turn-timeout 300`, `--wake-on CHAT,RESULT,...`, `--ack-after`,
-`--result-after`. Run one ORCH per token. See [docs/agents.md](docs/agents.md).
+`--result-after`, `--lease-ttl 60`. Only one ORCH serves a fleet: `run-orch` reads the relay for one
+ttl, then claims a lease (a `LEASE` frame every ttl/3). A second `run-orch` on the same token
+**stands by** (answers nothing, `orch-order` fails with `LEASE_HELD`, exit 6) and takes over
+when the holder is silent for one ttl; start-up takes up to one ttl. Workers follow the highest
+lease and re-join a new ORCH by themselves. The lease costs about 3 frames a minute: on
+ntfy.sh use `--lease-ttl 600`. See [docs/agents.md](docs/agents.md).
 
 ## Any agent, no repo or MD files needed
 

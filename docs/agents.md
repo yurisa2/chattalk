@@ -99,7 +99,20 @@ Each turn gets `CT_PROMPT`, `CT_EVENTS_JSON`, `CT_HOME`, `CT_BIN`, `CT_NAME`, `C
 output goes to `$CT_HOME/runs/orch-*.out`. The turn is killed on `!halt` or after the
 timeout, and its events are kept for the next turn. After a daemon restart a leftover turn
 is killed and its events return with `redelivered: true`. One `run-orch` per runtime
-directory, and **one ORCH per token**: two ORCHs would both answer HELLO.
+directory. A second ORCH on the same token is safe: it stands by.
+
+### ORCH lease
+
+At start `run-orch` listens for one `--lease-ttl` (default 60 s). With no live `LEASE` from
+another ORCH it claims epoch `last seen + 1` and renews every ttl/3. Otherwise it **stands by**:
+it answers no HELLO, `!status` or chat, dispatches nothing, and `orch-next`, `orch-order` and
+`orch-reply` fail with `LEASE_HELD` (exit 6). When the holder is silent for a ttl, the standby
+claims the next epoch and sends OP one ALERT; orders of the old ORCH are not moved, so check them.
+Every ORCH frame carries `lease=<epoch>`; workers and OP ignore lower epochs, and workers send
+a fresh HELLO to a higher one. `orch-status` shows `lease.role`. Cost: about 3 frames a minute
+at ttl 60, which uses the ntfy.sh free daily quota in about an hour. On ntfy.sh use
+`--lease-ttl 600`. Two ORCHs with the same epoch settle on the lower instance id. Old workers
+ignore `LEASE`; an old ORCH sends no lease, which new workers accept until they see one.
 
 ## Shared install, several users
 
