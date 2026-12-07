@@ -44,10 +44,14 @@ See `roles/orchestrator.md`, `roles/worker.md`, `examples/kickoff-prompts.md`.
 One file. With the GitHub CLI, or plain git, or curl:
 
 ```bash
-gh api repos/yurisa2/chattalk/contents/bin/ct -q .content | base64 -d > ct && chmod +x ct
+T=ct.tmp.$$; gh api repos/yurisa2/chattalk/contents/bin/ct -q .content | base64 -d > $T && [ -s $T ] && chmod +x $T && mv -f $T ct
 # or: git clone --depth 1 https://github.com/yurisa2/chattalk.git && cp chattalk/bin/ct .
-# or: curl -fsSL https://raw.githubusercontent.com/yurisa2/chattalk/main/bin/ct -o ct && chmod +x ct
+# or: curl -fsSL https://raw.githubusercontent.com/yurisa2/chattalk/main/bin/ct -o ct.tmp.$$ && chmod +x ct.tmp.$$ && mv -f ct.tmp.$$ ct
 ```
+
+The download goes to a temp file and is renamed only when complete, so a shared copy
+(`/opt/ct/bin/ct`) is never half-written. `ct --version` prints the protocol and release.
+`ct` writes nothing next to itself, so a read-only shared install serves many users.
 
 ## Quick start
 
@@ -77,7 +81,14 @@ limit (`no_result`) raises one `STALLED` event and one `ALERT` to OP, once per o
 `orch-status` shows the age of open orders.
 
 Options on `join`: `--server URL`, `--bearer TOKEN` (or env `CT_BEARER`; `CT_BEARER=... ct mint --server URL` embeds it in the token), `--poll` (for relays without streaming, such as [AgentNtfy](https://github.com/yurisa2/agentntfy)). `CT_HOME` overrides the
-runtime directory (default `/tmp/ct-<HANDLE>`).
+runtime directory (default `${XDG_RUNTIME_DIR:-/tmp}/ct-<uid>/<fleet>/<HANDLE>`, where `<fleet>` is
+12 hex of SHA-256 over relay URL and topic; an existing `/tmp/ct-<HANDLE>` still works).
+
+**ORCH daemon.** `./bin/ct run-orch --agent claude` (or `--cmd C`) keeps ORCH on the relay
+24/7 without a model: HELLO, ACK, RESULT, `!status`/`!halt`/`!resume` and stall alerts are
+handled in Python. The command starts only for decision events, with `CT_EVENTS_JSON` and
+`CT_BIN` set. Options: `--turn-timeout 300`, `--wake-on CHAT,RESULT,...`, `--ack-after`,
+`--result-after`. Run one ORCH per token. See [docs/agents.md](docs/agents.md).
 
 ## Any agent, no repo or MD files needed
 
@@ -159,7 +170,8 @@ is retried with the same id; otherwise `ct` exits 75 with `QUOTA_EXHAUSTED`.
 
 ## Runtime directory
 
-`/tmp/ct-<HANDLE>` (or `CT_HOME`): owned by your uid, not a symlink, mode `0700`;
+`${XDG_RUNTIME_DIR:-/tmp}/ct-<uid>/<fleet>/<HANDLE>` (or `CT_HOME`; legacy `/tmp/ct-<HANDLE>`
+still works), including every parent `ct` creates: owned by your uid, not a symlink, mode `0700`;
 `config.json` mode `0600`. All writes take `flock` on `state.lock` and use
 temp file, `fsync`, `os.replace`, directory `fsync`. Worker state lives in
 `worker_state.json`, ORCH state in `fleet.json`.

@@ -9,6 +9,7 @@ import argparse
 import base64
 import contextlib
 import fcntl
+import glob
 import hashlib
 import hmac
 import json
@@ -22,6 +23,10 @@ import sys
 import time
 
 VERSION = "1.0"
+RELEASE = "1.1.0"
+CT_BIN = os.path.realpath(__file__)
+WAKE_ON = ("CHAT", "RESULT", "ERROR", "ORPHANED", "BLOCKED_DEPENDENCY",
+           "WORKER_JOINED", "STALLED")
 RESERVED = ("OP", "ORCH")
 WORKER_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,15}$")
 HANDLE_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,15}$")
@@ -105,7 +110,11 @@ Dispatch: ct orch-order --to W --task VERIFY --focus "<what>" [--id X] [--after 
 Status: ct orch-status (shows attempt age). Stalls: ct watch [--ack-after 600]
 [--result-after 1800] emits one STALLED event and one ALERT to OP per stalled order. Verify a result yourself before relaying it. A worker silent
 10 minutes after an order: tell OP and re-send with --retry-of. After !halt do not
-dispatch until !resume. Put no secrets in orders; share links."""
+dispatch until !resume. Put no secrets in orders; share links.
+Daemon mode: ct run-orch --agent <claude|codex|opencode> | --cmd C keeps ORCH on the relay
+without a model (HELLO, ACK, RESULT, !status/!halt/!resume, stall ALERTs) and starts the
+model only for decision events, passed in CT_EVENTS_JSON (not orch-next). Call
+$CT_BIN orch-order / orch-reply / orch-status, then exit. One ORCH per token."""
 
 AGENTS = {
     "claude": 'claude -p "$CT_PROMPT"',
@@ -115,10 +124,12 @@ AGENTS = {
 
 
 # gh first; plain git when the gh CLI is missing (git needs repo access too)
-FETCH_CT = ("if command -v gh >/dev/null; then gh api repos/yurisa2/chattalk/contents/"
-            "bin/ct -q .content | base64 -d > ct; else git clone -q --depth 1 "
-            "https://github.com/yurisa2/chattalk.git ct-src && cp ct-src/bin/ct ct "
-            "&& rm -r ct-src; fi && chmod +x ct")
+# download to a temp file, then rename: nobody ever runs a half-written ct
+FETCH_CT = ("T=ct.tmp.$$; if command -v gh >/dev/null; then gh api repos/yurisa2/"
+            "chattalk/contents/bin/ct -q .content | base64 -d > $T; else git clone "
+            "-q --depth 1 https://github.com/yurisa2/chattalk.git ct-src.$$ && cp "
+            "ct-src.$$/bin/ct $T && rm -r ct-src.$$; fi && [ -s $T ] && chmod +x $T "
+            "&& mv -f $T ct")
 
 
 def order_prompt(name, o):
@@ -290,8 +301,33 @@ def mp_expire(mp, t):
 # --------------------------------------------------------------------------
 # Runtime directory and state store
 # --------------------------------------------------------------------------
-def home_for(name):
-    return os.environ.get("CT_HOME") or "/tmp/ct-%s" % name
+def fleet_id(server, topic):
+    """12 hex of SHA-256 over relay URL and topic (never the key)."""
+    return hashlib.sha256(("%s\n%s" % (server.rstrip("/"), topic)).encode(
+        "utf-8")).hexdigest()[:12]
+
+
+def runtime_base():
+    return os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp",
+                        "ct-%d" % os.getuid())
+
+
+def home_for(name, fleet=None):
+    """CT_HOME, else <base>/ct-<uid>/<fleet>/<HANDLE>. Without a fleet (any
+    command but join) the fleet is whichever one holds <HANDLE>; a valid legacy
+    /tmp/ct-<HANDLE> is used when no new-style directory exists.
+    shortcut: several fleets for one handle need CT_HOME, until a --fleet flag."""
+    if os.environ.get("CT_HOME"):
+        return os.environ["CT_HOME"]
+    base = runtime_base()
+    if fleet:
+        return os.path.join(base, fleet, name)
+    found = sorted(glob.glob(os.path.join(glob.escape(base), "*", name)))
+    if len(found) > 1:
+        raise CtError("%s is joined to several fleets; set CT_HOME" % name)
+    if found:
+        return found[0]
+    return "/tmp/ct-%s" % name       # legacy; load_config checks it
 
 
 def check_dir(path):
@@ -312,9 +348,14 @@ def check_file_private(path):
 
 
 def ensure_home(path):
-    if not os.path.lexists(path):
-        os.makedirs(path, 0o700)
-        os.chmod(path, 0o700)
+    todo = []
+    p = path
+    while not os.path.lexists(p):       # parents ct creates are 0700 too
+        todo.append(p)
+        p = os.path.dirname(p)
+    for d in reversed(todo):
+        os.mkdir(d, 0o700)
+        os.chmod(d, 0o700)
     check_dir(path)
 
 
@@ -429,7 +470,9 @@ class Transport(object):
         self.url = "%s/%s" % (server.rstrip("/"), topic)
         self.hdr = []
         if bearer:
-            hp = os.path.join(home or "/tmp", "bearer.hdr")
+            if not home:
+                raise CtError("a bearer needs a runtime directory")
+            hp = os.path.join(home, "bearer.hdr")
             atomic_write(hp, ("Authorization: Bearer %s\n" % bearer).encode())
             self.hdr = ["-H", "@" + hp]
 
@@ -954,6 +997,7 @@ class Worker(Node):
         env = dict(os.environ)
         env.update({"CT_ORDER_ID": o["oid"], "CT_TASK": o["task"],
                     "CT_FOCUS": o["focus"], "CT_NAME": self.name,
+                    "CT_BIN": CT_BIN,
                     "CT_HALT_EPOCH": str(o["halt_epoch"]),
                     "CT_ORDER_JSON": json.dumps(o, sort_keys=True),
                     "CT_PROMPT": order_prompt(self.name, o)})
@@ -1015,7 +1059,8 @@ class Orch(Node):
         return {"cursor": None, "workers": {}, "retired_insts": [],
                 "attempts": {}, "halt_epoch": 0, "paused": False,
                 "pending_controls": [], "control_outcomes": {},
-                "seen_ids": {}, "events": [], "mp": {}, "notes": []}
+                "seen_ids": {}, "events": [], "mp": {}, "notes": [],
+                "orch_turn": None, "pending_wake": []}
 
     # ---- helpers ------------------------------------------------------------
     def emit(self, st, event, **kw):
@@ -1375,6 +1420,169 @@ class Orch(Node):
                       until=lambda: bool(self.store.read()["events"]))
             self.flush()
 
+    # ---- daemon (ct run-orch) --------------------------------------------------
+    @contextlib.contextmanager
+    def single_instance(self):
+        fd = os.open(os.path.join(self.home, "orch.lock"),
+                     os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                raise CtError("another run-orch already runs in %s" % self.home)
+            yield
+        finally:
+            os.close(fd)
+
+    def log_event(self, e):
+        fd = os.open(os.path.join(self.home, "events.log"),
+                     os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, (json.dumps(e, sort_keys=True) + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+
+    def route_events(self, wake_on=WAKE_ON):
+        """Wake types go to pending_wake; the rest to events.log."""
+        dropped = []
+        with self.store.txn() as st:
+            pw = st.setdefault("pending_wake", [])
+            for e in st["events"]:
+                (pw if e["event"] in wake_on else dropped).append(e)
+            st["events"] = []
+        for e in dropped:
+            self.log_event(e)
+
+    @staticmethod
+    def kill_group(pgid):
+        # shortcut: a recycled pgid after a reboot could be hit; never our own group
+        if pgid and pgid != os.getpgrp():
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+    def requeue_turn(self, redelivered=False):
+        """Put the running turn's events back at the front; clear the turn."""
+        with self.store.txn() as st:
+            turn = st.get("orch_turn")
+            if not turn:
+                return None
+            for e in turn["events"]:
+                if redelivered:
+                    e["redelivered"] = True
+            st["pending_wake"] = turn["events"] + st.get("pending_wake", [])
+            st["orch_turn"] = None
+            return turn
+
+    def recover_turn(self):
+        """Restart: kill a leftover turn and redeliver its events."""
+        turn = self.store.read().get("orch_turn")
+        if turn:
+            self.kill_group(turn.get("pgid"))
+            self.requeue_turn(redelivered=True)
+
+    def supervise_turn(self, turn_timeout=300):
+        st = self.store.read()
+        turn = st.get("orch_turn")
+        if not turn:
+            return
+        if getattr(self, "proc", None) is None:       # not ours: treat as restart
+            self.recover_turn()
+            return
+        if self.proc.poll() is not None:
+            self.proc = None
+            with self.store.txn() as s:
+                s["orch_turn"] = None
+            return
+        reason = None
+        if st["halt_epoch"] > turn["epoch"]:
+            reason = "halt"
+        elif now() - turn["started"] > turn_timeout:
+            reason = "timeout"
+        if reason:
+            self.kill_group(turn["pgid"] or self.proc.pid)
+            try:
+                self.proc.wait(timeout=5)
+            except Exception:
+                pass
+            self.proc = None
+            self.requeue_turn()
+            self.log_event({"event": "turn_killed", "reason": reason,
+                            "ts": int(now())})
+
+    def turn_prompt(self, events):
+        return (ROLE_ORCH + "\n\nDAEMON MODE: ct run-orch serves the relay and woke you "
+                "for the events in CT_EVENTS_JSON. Do not call orch-next. Decide, act "
+                "with $CT_BIN orch-order / orch-reply / orch-status, then exit. An "
+                "event with redelivered=true may already be handled: run $CT_BIN "
+                "orch-status before acting on it.\nEVENTS: "
+                + json.dumps(events, sort_keys=True))
+
+    def maybe_start_turn(self, cmd):
+        with self.store.txn() as st:
+            if st.get("orch_turn") or st["paused"] or not st.get("pending_wake"):
+                return False
+            events, st["pending_wake"] = st["pending_wake"], []
+            runs = os.path.join(self.home, "runs")
+            outp = os.path.join(runs, "orch-%d-%s.out" % (now(), secrets.token_hex(2)))
+            st["orch_turn"] = {"pgid": None, "events": events,
+                               "epoch": st["halt_epoch"], "started": now(),
+                               "out": outp}
+            epoch = st["halt_epoch"]
+        os.makedirs(runs, 0o700, exist_ok=True)
+        env = dict(os.environ)
+        env.update({"CT_PROMPT": self.turn_prompt(events),
+                    "CT_EVENTS_JSON": json.dumps(events, sort_keys=True),
+                    "CT_HOME": self.home, "CT_BIN": CT_BIN, "CT_NAME": self.name,
+                    "CT_HALT_EPOCH": str(epoch)})
+        try:
+            with open(outp, "wb") as fo:
+                self.proc = subprocess.Popen(["/bin/sh", "-c", cmd], env=env,
+                                             stdout=fo, stderr=subprocess.STDOUT,
+                                             start_new_session=True)
+        except OSError:
+            self.proc = None
+            self.requeue_turn()
+            self.log_event({"event": "turn_launch_failed", "ts": int(now())})
+            return False
+        with self.store.txn() as st:
+            if st.get("orch_turn"):
+                st["orch_turn"]["pgid"] = self.proc.pid
+        return True
+
+    def orch_cycle(self, cmd, wake_on=WAKE_ON, turn_timeout=300,
+                   ack_after=600, result_after=1800):
+        self.route_events(wake_on)
+        self.supervise_turn(turn_timeout)
+        self.watch(ack_after, result_after)       # also flushes
+        self.route_events(wake_on)
+        self.maybe_start_turn(cmd)
+
+    def wake_ready(self):
+        st = self.store.read()
+        turn = st.get("orch_turn")
+        if st["events"]:
+            return True
+        proc = getattr(self, "proc", None)
+        return bool(turn and (st["halt_epoch"] > turn["epoch"]
+                              or (proc is not None and proc.poll() is not None)))
+
+    def run_orch(self, cmd, wake_on=WAKE_ON, turn_timeout=300, ack_after=600,
+                 result_after=1800, max_loops=None):
+        self.proc = None
+        with self.single_instance():
+            self.recover_turn()
+            self.recover()
+            loops = 0
+            while True:
+                loops += 1
+                self.orch_cycle(cmd, wake_on, turn_timeout, ack_after, result_after)
+                if max_loops is not None and loops >= max_loops:
+                    return 0
+                self.poll(STREAM_CHUNK, until=self.wake_ready)
+                self.flush()
+
 
 # --------------------------------------------------------------------------
 # OP (operator)
@@ -1474,14 +1682,17 @@ def cmd_mint(a):
 def cmd_join(a):
     if not HANDLE_RE.match(a.name):
         raise CtError("bad handle")
-    home = home_for(a.name)
     cfg = decode_token(a.token)
     if a.server:
         cfg["server"] = a.server.rstrip("/")
+    home = home_for(a.name, fleet_id(cfg["server"], cfg["topic"]))
     if a.bearer or os.environ.get("CT_BEARER"):
         cfg["bearer"] = a.bearer or os.environ["CT_BEARER"]
     if a.poll:
         cfg["poll"] = True
+    if not os.environ.get("CT_HOME"):     # parents must be ours and 0700 too
+        ensure_home(os.path.dirname(os.path.dirname(home)))
+        ensure_home(os.path.dirname(home))
     write_config(home, cfg)
     if a.name == "ORCH":
         n = Orch(a.name, home)
@@ -1589,6 +1800,15 @@ def cmd_orch_order(a):
     return 0
 
 
+def cmd_run_orch(a):
+    wake = tuple(x for x in a.wake_on.split(",") if x)
+    if not wake:
+        raise CtError("--wake-on needs at least one event type")
+    o = Orch("ORCH")
+    return o.run_orch(a.cmd or AGENTS[a.agent], wake, a.turn_timeout,
+                      a.ack_after, a.result_after)
+
+
 def cmd_orch_reply(a):
     Orch("ORCH").reply(a.re, " ".join(a.text), a.alert)
     out({"replied": a.re})
@@ -1626,6 +1846,8 @@ def cmd_orch_status(a):
 
 def build_parser():
     p = argparse.ArgumentParser(prog="ct", description="ChatTalk CT1 v1.0")
+    p.add_argument("--version", action="version",
+                   version="ct protocol CT1 release %s" % RELEASE)
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("mint")
     s.add_argument("--server", default="https://ntfy.sh")
@@ -1697,6 +1919,16 @@ def build_parser():
     s.add_argument("--unblock-on")
     s.add_argument("--retry-of")
     s.set_defaults(fn=cmd_orch_order)
+    s = sub.add_parser("run-orch", help="ORCH daemon: serve the relay, wake a model "
+                       "only for decision events")
+    g = s.add_mutually_exclusive_group(required=True)
+    g.add_argument("--cmd")
+    g.add_argument("--agent", choices=sorted(AGENTS))
+    s.add_argument("--turn-timeout", type=int, default=300)
+    s.add_argument("--wake-on", default=",".join(WAKE_ON))
+    s.add_argument("--ack-after", type=int, default=600)
+    s.add_argument("--result-after", type=int, default=1800)
+    s.set_defaults(fn=cmd_run_orch)
     s = sub.add_parser("orch-reply")
     s.add_argument("--re", required=True)
     s.add_argument("--alert", action="store_true")

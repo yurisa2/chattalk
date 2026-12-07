@@ -128,9 +128,10 @@ def test_runtime_dir_checks(ct, tmp_path):
     ct.check_file_private(str(cfg))
 
 
-def test_default_home_and_override(ct, monkeypatch):
+def test_default_home_and_override(ct, monkeypatch, tmp_path):
     monkeypatch.delenv("CT_HOME", raising=False)
-    assert ct.home_for("W1") == "/tmp/ct-W1"
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    assert ct.home_for("W1") == "/tmp/ct-W1"      # nothing joined: legacy path
     monkeypatch.setenv("CT_HOME", "/x/y")
     assert ct.home_for("W1") == "/x/y"
 
