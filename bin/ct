@@ -139,9 +139,32 @@ HUMAN_RULE = ('If ct next exits 7, a person wrote to you: answer once with '
               'ct reply --name <NAME> "<text>", then run ct next again. '
               'Never stop the loop to chat.')
 ROLE_LABEL = {"Worker": "worker", "Orch": "orchestrator"}
+DEFAULT_WAIT = 120          # default `ct next` wait in prompts; longer is opt-in
+TIMEOUT_MAX = 570           # so the tool timeout (N+30)*1000 stays <= 600000 ms
+JOIN_BACKOFF = (15, 30, 60)  # HELLO delays after the first try, then JOIN_RETRY
+JOIN_RETRY = 120
+JOIN_GIVE_UP = 1800         # JOIN_FAILED only after 30 min without JOIN_ACK
+# One source for the rules that must survive a compaction (role text and prompt).
+FIRST_RULE = ("A request that is not an order is not for you: run "
+              "./ct next --name <NAME>.")
+RECOVERY = ("If you ever wrote a summary, answered a question, or stopped, run "
+            "./ct next --name <NAME> again at once.")
+CONTRACT = ("Loop: ./ct next --name <NAME> --timeout <WAIT>",
+            "Answer only with ./ct done or ./ct error.",
+            "A request that is not an order is not for you: run ./ct next.")
 
 
-ROLE_WORKER = """ROLE: worker (read-only). You do read-only work for ORCH.
+def contract_text(name, wait=DEFAULT_WAIT):
+    return "\n".join("  " + x for x in CONTRACT).replace(
+        "<NAME>", name).replace("<WAIT>", str(wait))
+
+
+def tool_timeout_ms(wait):
+    return (wait + 30) * 1000
+
+
+ROLE_WORKER = FIRST_RULE + """
+ROLE: worker (read-only). You do read-only work for ORCH.
 Never merge, push, deploy, delete, or change anything outside your own scratch folder.
 Put no secrets in any field.
 Finish every order through ct, never only in chat:
@@ -149,12 +172,17 @@ Finish every order through ct, never only in chat:
   ct error --name <NAME> --reason "<short>"
 If done or error says pending (exit 1), run: ct flush --name <NAME>
 Loop: ct next --name <NAME> --timeout 120 -> do the order -> ct done or ct error -> ct next.
+Every ct command ends with a line NEXT: <command>. Run that command next.
+%(recovery)s
+Write these 3 lines into AGENTS.md or CLAUDE.md in your working folder (ct never writes it):
+%(contract)s
 %(human)s
 Last output line when you run under run-worker: %(fmt)s
 Verdicts DONE, MERGE and OK pass. Any other verdict blocks dependent orders.
 Exit codes of every ct command:
-%(exits)s""" % {"human": HUMAN_RULE, "fmt": RESULT_FORMAT, "exits": "\n".join(
-    "  %d %s: %s" % x for x in EXIT_CODES)}
+%(exits)s""" % {"human": HUMAN_RULE, "fmt": RESULT_FORMAT, "recovery": RECOVERY,
+                "contract": contract_text("<NAME>"), "exits": "\n".join(
+                    "  %d %s: %s" % x for x in EXIT_CODES)}
 
 ROLE_ORCH = """ROLE: ORCH (read-only). You coordinate workers and propose actions to OP.
 You never merge, push, deploy or delete. Put no secrets in orders; share links.
@@ -880,6 +908,7 @@ def new_inst():
 
 class Worker(Node):
     STATE_FILE = "worker_state.json"
+    fit = None          # set by fit_note: note_cut, note_kept, note_was
 
     def default_state(self):
         return {"name": self.name, "inst": None, "gen": None, "state": "JOINING",
@@ -897,6 +926,7 @@ class Worker(Node):
             st.clear()
             st.update(self.default_state())
             st["inst"] = new_inst()
+            st["join_started_at"] = now()
         return self.store.read()
 
     # ---- frame handling ---------------------------------------------------
@@ -1054,15 +1084,18 @@ class Worker(Node):
                 return
             if t < st["next_hello_at"]:
                 return
-            if st["hello_tries"] >= len(HELLO_BACKOFF):
+            started = st.setdefault("join_started_at", t)   # older state files
+            if t - started >= JOIN_GIVE_UP:
                 st["state"] = "JOIN_FAILED"
                 return
             wire = self.frame("ORCH", "HELLO", {"inst": st["inst"]})
             st["outbox"] = [x for x in st["outbox"]
                             if x["wire"].split("|")[5] != "HELLO"]
             self.queue(st, wire)
-            st["next_hello_at"] = t + HELLO_BACKOFF[st["hello_tries"]]
-            st["hello_tries"] += 1
+            n = st["hello_tries"]
+            st["next_hello_at"] = t + (JOIN_BACKOFF[n] if n < len(JOIN_BACKOFF)
+                                       else JOIN_RETRY)
+            st["hello_tries"] = n + 1
 
     def tick(self):
         self.flush_terminal()
@@ -1086,10 +1119,54 @@ class Worker(Node):
                 body = {"oid": oid, "inst": st["inst"], "gen": st["gen"]}
                 body.update(fields)
                 fid = new_id()
-                wire = make_frame(self.key, self.name, "ORCH", typ, body, fid=fid)
+                try:
+                    wire = make_frame(self.key, self.name, "ORCH", typ, body,
+                                      fid=fid)
+                except FrameTooLarge:
+                    if not body.get("note"):
+                        raise
+                    wire = self.fit_note(st, typ, body, fid)
                 st["pending_terminal"] = {"order_id": oid, "frame_id": fid,
                                           "wire_frame": wire}
-        return self.flush_terminal()
+        ok = self.flush_terminal()
+        if self.fit:
+            self.flush()                     # the REPLY parts follow the RESULT
+        return ok
+
+    def fit_note(self, st, typ, body, fid):
+        """Cut an over-long note on a character boundary (never mid code point;
+        the limit is in bytes) and say so. The full note also goes to ORCH as a
+        REPLY in (k/n) parts when it fits in 8; otherwise only the cut note goes."""
+        full = body["note"]
+        mark = "\u2026(cut)"
+
+        def build(k):
+            b = dict(body)
+            b.update({"note": full[:k] + mark, "note_cut": "true",
+                      "note_kept": k, "note_was": len(full)})
+            return make_frame(self.key, self.name, "ORCH", typ, b, fid=fid)
+
+        lo, hi, wire = 0, len(full), None
+        while lo <= hi:                  # largest k that fits (size grows with k)
+            mid = (lo + hi) // 2
+            try:
+                w = build(mid)
+            except FrameTooLarge:
+                hi = mid - 1
+                continue
+            wire, lo = w, mid + 1
+            self.fit = {"note_cut": True, "note_kept": mid, "note_was": len(full)}
+        if wire is None:
+            raise FrameTooLarge("RESULT frame exceeds %d bytes without its note"
+                                % WORK_MAX)
+        try:
+            for w in build_text_frames(self.key, self.name, "ORCH", "REPLY", full,
+                                       "N-" + fid, {"oid": body["oid"],
+                                                    "inst": st["inst"]}):
+                self.queue(st, w)
+        except FrameTooLarge:
+            pass
+        return wire
 
     def flush_terminal(self):
         with self.publish_lock():
@@ -1140,10 +1217,18 @@ class Worker(Node):
     def next_order(self, timeout=30, resume_active=False, abandon_active=False):
         """Returns (exit_code, dict)."""
         deadline = time.time() + (timeout or 0)
+        with self.store.txn() as s:
+            s["next_timeout"] = timeout
         self.tick()
         st = self.store.read()
         a = st["active"]
         if a:
+            if a["h"] == "LAUNCHING" and not a.get("print_started", True) \
+                    and not abandon_active:      # killed before any output
+                with self.store.txn() as s:
+                    s["notes"] = (s.get("notes", []) + [
+                        "redelivered %s" % a["order"]["oid"]])[-50:]
+                return 0, self.handoff(a["order"])
             if a["h"] in ("LAUNCHING", "HANDED_OFF"):
                 if resume_active:
                     with self.store.txn() as s:
@@ -1186,7 +1271,10 @@ class Worker(Node):
     def handoff(self, o):
         with self.store.txn() as s:
             s["active"]["h"] = "LAUNCHING"
+            s["active"]["print_started"] = False
         out = self.order_out(self.store.read(), o)
+        with self.store.txn() as s:              # a kill before this is re-delivered
+            s["active"]["print_started"] = True
         sys.stdout.write(json.dumps(out, sort_keys=True) + "\n")
         sys.stdout.flush()
         with self.store.txn() as s:
@@ -1645,6 +1733,11 @@ class Orch(Node):
             self.on_ack(st, fr)
         elif fr.type in ("RESULT", "ERROR"):
             self.on_terminal(st, fr)
+        elif fr.type == "REPLY" and fr.frm != "OP":     # a cut note in full
+            att = self.match_attempt(st, fr)
+            r = mp_add(st["mp"], fr, now()) if att else None
+            if r:
+                att["full_note"] = r[1]
         elif fr.type == "CHAT" and fr.frm == "OP":
             r = mp_add(st["mp"], fr, now())
             if r:
@@ -1705,8 +1798,17 @@ class Orch(Node):
         if fr.type == "RESULT":
             self.terminate(st, att, "RESULT", verdict=fr.body.get("verdict", ""),
                            link=fr.body.get("link", ""), note=fr.body.get("note", ""))
+            cut = {}
+            if fr.body.get("note_cut") == "true":
+                try:
+                    cut = {"note_cut": True, "note_kept": int(fr.body["note_kept"]),
+                           "note_was": int(fr.body["note_was"])}
+                except (KeyError, ValueError):
+                    cut = {"note_cut": True}
+                att.update(cut)
             self.emit(st, "RESULT", oid=att["id"], worker=att["worker"],
-                      verdict=att["verdict"], link=att["link"], note=att["note"])
+                      verdict=att["verdict"], link=att["link"], note=att["note"],
+                      **cut)
         else:
             self.terminate(st, att, "ERROR", reason=fr.body.get("reason", ""))
             self.emit(st, "ERROR", oid=att["id"], worker=att["worker"],
@@ -2214,18 +2316,56 @@ def cmd_join(a):
     return 0
 
 
+def loop_cmd(name, wait):
+    """The worker loop command; over 120 s it names the tool timeout to set.
+    A 0 s poll (tests, scripts) is shown as the 120 s loop."""
+    wait = wait or DEFAULT_WAIT
+    c = "./ct next --name %s --timeout %d" % (name, wait)
+    if wait > DEFAULT_WAIT:
+        c += " # tool timeout >= %d ms" % tool_timeout_ms(wait)
+    return c
+
+
+def worker_next(w, cmd=None):
+    """Last output line of every worker command: the exact command to run next."""
+    if cmd is None:
+        cmd = loop_cmd(w.name, w.store.read().get("next_timeout") or DEFAULT_WAIT)
+    sys.stdout.write("NEXT: %s\n" % cmd)
+    sys.stdout.flush()
+
+
+def orch_next():
+    # a run-orch turn must not call orch-next, so it gets no such hint
+    if not os.environ.get("CT_EVENTS_JSON"):
+        sys.stdout.write("NEXT: ct orch-next\n")
+        sys.stdout.flush()
+
+
 def cmd_next(a):
     w = Worker(a.name)
     code, d = w.next_order(a.timeout, a.resume_active, a.abandon_active)
+    if code == EXIT["NO_ORDER"]:
+        d["you"] = a.name
+        d["next"] = loop_cmd(a.name, a.timeout)
     if not d.get("_printed"):
         out(d)
+    nxt = {0: "./ct done --name %s --verdict OK --link <url> --note \"<short>\" "
+              "# or ./ct error --name %s --reason \"<short>\"" % (a.name, a.name),
+           3: "./ct next --name %s --resume-active" % a.name,
+           5: "./ct join --name %s --token <TOKEN>" % a.name,
+           7: "./ct reply --name %s \"<answer>\"" % a.name}
+    if code != EXIT["SUPERSEDED"]:
+        worker_next(w, nxt.get(code))
     return code
 
 
 def cmd_done(a):
     w = Worker(a.name)
     ok = w.finish("RESULT", {"verdict": a.verdict, "link": a.link, "note": a.note})
-    out({"published": ok, "pending": not ok})
+    d = {"published": ok, "pending": not ok}
+    d.update(w.fit or {})
+    out(d)
+    worker_next(w, None if ok else "./ct flush --name %s" % a.name)
     return EXIT["OK"] if ok else EXIT["PENDING"]
 
 
@@ -2233,6 +2373,7 @@ def cmd_error(a):
     w = Worker(a.name)
     ok = w.finish("ERROR", {"reason": a.reason})
     out({"published": ok, "pending": not ok})
+    worker_next(w, None if ok else "./ct flush --name %s" % a.name)
     return EXIT["OK"] if ok else EXIT["PENDING"]
 
 
@@ -2240,6 +2381,7 @@ def cmd_flush(a):
     w = Worker(a.name)
     ok = w.flush_terminal() and w.flush()
     out({"flushed": ok})
+    worker_next(w, None if ok else "./ct flush --name %s" % a.name)
     return EXIT["OK"] if ok else EXIT["PENDING"]
 
 
@@ -2264,12 +2406,21 @@ def cmd_prompt(a):
               "./ct run-worker --name %s --cmd '%s'"
               % (get, a.name, tok, " --poll" if a.poll else "", a.name, cmd))
     else:
-        print("You are worker %s in a read-only ChatTalk test. Run: %s\n"
+        wait = a.wait or DEFAULT_WAIT
+        tool = (" Set the tool timeout of every ./ct next call to at least %d ms "
+                "(the wait plus 30 s); a shorter tool timeout kills the call."
+                % tool_timeout_ms(wait)) if wait > DEFAULT_WAIT else ""
+        print("You are worker %s in a read-only ChatTalk test. %s Run: %s\n"
               "Run: ./ct join --name %s --token %s%s ; then run ./ct role worker and obey it.\n"
-              "Loop forever: ./ct next --name %s --timeout 120 -> do the order read-only -> "
+              "Write these 3 lines into AGENTS.md or CLAUDE.md in your working folder "
+              "(ct never writes it):\n%s\n"
+              "Loop forever: ./ct next --name %s --timeout %d -> do the order read-only -> "
               "answer ONLY with ./ct done / ./ct error (a chat reply does not count) -> "
-              "./ct next again. %s Result line under run-worker: %s"
-              % (a.name, get, a.name, tok, " --poll" if a.poll else "", a.name,
+              "./ct next again.%s Every ct command ends with a line NEXT: <command>: run it. "
+              "%s %s Result line under run-worker: %s"
+              % (a.name, FIRST_RULE.replace("<NAME>", a.name), get, a.name, tok,
+                 " --poll" if a.poll else "", contract_text(a.name, wait), a.name,
+                 wait, tool, RECOVERY.replace("<NAME>", a.name),
                  HUMAN_RULE.replace("ct ", "./ct ").replace("<NAME>", a.name),
                  RESULT_FORMAT))
     return 0
@@ -2289,8 +2440,10 @@ def cmd_orch_next(a):
     e = o.next_event(a.timeout)
     if e is None:
         out({"event": "NONE"})
+        orch_next()
         return EXIT["NO_ORDER"]
     out(e)
+    orch_next()
     return 0
 
 
@@ -2300,6 +2453,7 @@ def cmd_orch_order(a):
     oid = o.create_order(a.to, a.task, a.focus, a.id, split(a.after),
                          split(a.unblock_on) or DEFAULT_UNBLOCK, a.retry_of)
     out({"order": oid})
+    orch_next()
     return 0
 
 
@@ -2321,6 +2475,7 @@ def cmd_orch_reply(a):
         raise UsageError("orch-reply needs --re <id> or --human")
     Orch("ORCH").reply(a.re, " ".join(a.text), a.alert)
     out({"replied": a.re})
+    orch_next()
     return 0
 
 
@@ -2335,11 +2490,16 @@ def cmd_reply(a):
         n = Worker(a.name)
     n.publish_plain(" ".join(a.text))
     out({"replied": a.name})
+    if a.name == "ORCH":
+        orch_next()
+    else:
+        worker_next(n)
     return 0
 
 
 def cmd_watch(a):
     out({"stalled": Orch("ORCH").watch(a.ack_after, a.result_after)})
+    orch_next()
     return 0
 
 
@@ -2358,7 +2518,8 @@ def cmd_orch_status(a):
     for k, v in st["attempts"].items():
         d = {"state": STATE_NAMES[v["state"]], "outcome": v["outcome"],
              "worker": v["worker"]}
-        for f in ("note", "reason"):
+        for f in ("note", "reason", "note_cut", "note_kept", "note_was",
+                  "full_note"):
             if v.get(f):
                 d[f] = v[f]
         age = attempt_age(v, t)
@@ -2369,7 +2530,24 @@ def cmd_orch_status(a):
          "attempts": atts, "lease": {"role": st.get("lease_role"),
                                      "epoch": st.get("lease", 0),
                                      "orch": st.get("orch_inst")}})
+    orch_next()
     return 0
+
+
+def wait_arg(v, lo=1):
+    try:
+        n = int(v)
+    except ValueError:
+        n = -1
+    if not lo <= n <= TIMEOUT_MAX:
+        raise argparse.ArgumentTypeError(
+            "%r is not allowed: use a whole number of seconds from %d to %d"
+            % (v, lo, TIMEOUT_MAX))
+    return n
+
+
+def next_timeout_arg(v):
+    return wait_arg(v, 0)        # 0 stays allowed: poll once and return
 
 
 class Parser(argparse.ArgumentParser):
@@ -2415,8 +2593,9 @@ def build_parser():
                    help="relay has no streaming (e.g. AgentNtfy): poll with ?poll=1")
     s = add("next", "worker: wait for the next order (exit 0) or human line (exit 7)")
     s.add_argument("--name", required=True, help=name_help)
-    s.add_argument("--timeout", type=int, default=30,
-                   help="seconds to wait before exit 2 (default 30)")
+    s.add_argument("--timeout", type=next_timeout_arg, default=30,
+                   help="seconds to wait before exit 2 (1 to %d, default 30; the "
+                   "loop uses %d)" % (TIMEOUT_MAX, DEFAULT_WAIT))
     g = s.add_mutually_exclusive_group()
     g.add_argument("--resume-active", action="store_true",
                    help="after exit 3: continue the order that was handed off")
@@ -2446,6 +2625,9 @@ def build_parser():
     s.add_argument("--token", help="the ct1_ token (default: a <TOKEN> placeholder)")
     s.add_argument("--poll", action="store_true",
                    help="relay has no streaming: add --poll to the join line")
+    s.add_argument("--wait", type=wait_arg, help="opt in to a longer `ct next` wait "
+                   "(1 to %d s; default %d) and print the tool timeout to set"
+                   % (TIMEOUT_MAX, DEFAULT_WAIT))
     s.add_argument("--runner", help="claude|codex|opencode|<any command>: print a "
                    "run-worker setup instead of an interactive prompt")
     s = add("say", "OP: send chat text or !status, !halt, !resume to ORCH")

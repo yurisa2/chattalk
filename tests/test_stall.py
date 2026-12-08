@@ -134,7 +134,7 @@ def test_status_age_only_for_open_attempts(world, ct, clock, monkeypatch, capsys
     clock.advance(42)
     monkeypatch.setenv("CT_HOME", orch.home)
     assert ct.main(["orch-status"]) == 0
-    d = json.loads(capsys.readouterr().out)
+    d = json.loads(capsys.readouterr().out.splitlines()[0])
     assert d["attempts"]["A"]["age"] == 42
     assert "age" not in d["attempts"]["B"]
 
@@ -145,7 +145,7 @@ def test_watch_cli(world, ct, clock, monkeypatch, capsys):
     clock.advance(30)
     monkeypatch.setenv("CT_HOME", orch.home)
     assert ct.main(["watch", "--ack-after", "10"]) == 0
-    d = json.loads(capsys.readouterr().out)
+    d = json.loads(capsys.readouterr().out.splitlines()[0])
     assert d["stalled"][0]["oid"] == "A"
 
 
