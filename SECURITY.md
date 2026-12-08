@@ -1,15 +1,15 @@
 # Security
 
-CT1 protocol, release 1.4.0.
+CT1 protocol, release 1.5.0.
 
 ## Reporting a vulnerability
 
 Please report privately through GitHub: **Security -> Report a vulnerability** on
 this repository. Do not open a public issue for a security problem.
 
-## Threat model (CT1 protocol, release 1.4.0)
+## Threat model (CT1 protocol, release 1.5.0)
 
-- **Shared-key trust group.** Everyone holding a `ct1_` token (relay URL, topic and a
+- **Shared-key trust group.** Everyone holding a `ct1_` or `ct2_` token (relay URL, topic and a
   32-byte HMAC key) can send valid frames as any handle. The HMAC proves "a key holder
   sent this", not which one.
 - **Signed, not encrypted.** Frames are readable by anyone who can read the relay topic.
@@ -39,3 +39,8 @@ this repository. Do not open a public issue for a security problem.
 Forging or replaying a frame without the key, bypassing the MAC check, a
 decode-before-verify path, state corruption from crafted frames, or `ct` leaking the
 key or bearer in logs, output or files other than `config.json`.
+
+## Token files
+
+A token file (such as `.ct-token`) holds the shared key: keep it mode 0600 and never commit
+it (`.ct-token` is in `.gitignore`). The `ct2_` check catches copy damage, not tampering.

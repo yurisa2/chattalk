@@ -81,8 +81,12 @@ read -s CT_BEARER && export CT_BEARER
 ./bin/ct mint --server https://<host>/agentntfy --poll --b64   # unknown hosts get no profile
 ```
 
-The `ct1_` token carries the bearer, poll mode and base64 transport, so every
+The `ct2_` token (`ct1_` still works) carries the bearer, poll mode and base64 transport, so every
 client joins with just `--token`. The token is base64, not encrypted: treat it as a secret.
+Its last 8 characters are a check: a token damaged by retyping is refused (`TOKEN_DAMAGED`).
+To avoid retyping, save it once to a file (mode 0600, never committed; `.ct-token` is in
+`.gitignore`) and join with `--token-file .ct-token` or env `CT_TOKEN`. `ct prompt --token-file F`
+writes that into the prompt. Compare the fleet id printed by `ct join` with `ct orch-status`.
 
 ## ORCH as a daemon: `ct run-orch`
 

@@ -23,7 +23,7 @@ import sys
 import time
 
 VERSION = "1.0"
-RELEASE = "1.4.0"
+RELEASE = "1.5.0"
 CT_BIN = os.path.realpath(__file__)
 WAKE_ON = ("CHAT", "RESULT", "ERROR", "ORPHANED", "BLOCKED_DEPENDENCY",
            "WORKER_JOINED", "STALLED", "HUMAN")
@@ -102,6 +102,10 @@ class UsageError(CtError):
     code = "USAGE"
 
 
+class TokenDamaged(CtError):
+    code = "TOKEN_DAMAGED"
+
+
 # One table for every ct exit code: main(), the role text and the docs use it.
 EXIT_CODES = (
     (0, "OK", "done; an order or event was returned"),
@@ -110,7 +114,7 @@ EXIT_CODES = (
     (3, "HANDOFF_UNCERTAIN", "use --resume-active or --abandon-active"),
     (4, "SUPERSEDED", "another copy took your name: stop"),
     (5, "JOIN_FAILED", "ORCH never answered the join: tell OP"),
-    (6, "CT_ERROR", "ct refused: read stderr (NOT_JOINED, LEASE_HELD, ...)"),
+    (6, "CT_ERROR", "ct refused: read stderr (NOT_JOINED, LEASE_HELD, TOKEN_DAMAGED, ...)"),
     (7, "HUMAN", "a person wrote to you: ct reply, then ct next"),
     (8, "NO_ACTIVE", "no open order: nothing to finish"),
     (10, "RELAY_ACCEPTED", "ct say: sent, ORCH has not answered yet"),
@@ -550,7 +554,12 @@ def split_plain(text, limit):
         n = len(chunks)
 
 
-def mint_token(server=DEFAULT_SERVER, bearer=None, poll=None, b64=None):
+def token_check(body):
+    """8 lowercase base32 chars of the first 5 bytes of SHA-256 over the body."""
+    return base64.b32encode(hashlib.sha256(body.encode()).digest()[:5]).decode().lower()
+
+
+def mint_token(server=DEFAULT_SERVER, bearer=None, poll=None, b64=None, fmt="ct2"):
     # poll/b64: True/False force the flag, None takes the relay profile
     prof = RELAY_PROFILES.get(server.rstrip("/"), {})
     if poll is None:
@@ -566,14 +575,21 @@ def mint_token(server=DEFAULT_SERVER, bearer=None, poll=None, b64=None):
         payload["p"] = 1
     if b64:
         payload["e"] = 1
-    return "ct1_" + base64.urlsafe_b64encode(
+    body = base64.urlsafe_b64encode(
         json.dumps(payload, sort_keys=True).encode()).decode().rstrip("=")
+    return "ct1_" + body if fmt == "ct1" else "ct2_" + body + token_check(body)
 
 
 def decode_token(tok):
-    if not tok.startswith("ct1_"):
+    """Verify the check of a ct2_ token before decoding; ct1_ has none."""
+    if tok.startswith("ct2_"):
+        raw, chk = tok[4:-8], tok[-8:]
+        if len(tok) < 13 or chk != token_check(raw):
+            raise TokenDamaged("copy the token again")
+    elif tok.startswith("ct1_"):
+        raw = tok[4:]
+    else:
         raise CtError("bad token")
-    raw = tok[4:]
     raw += "=" * (-len(raw) % 4)
     try:
         d = json.loads(base64.urlsafe_b64decode(raw.encode()).decode())
@@ -721,6 +737,10 @@ class Transport(object):
 class Node(object):
     STATE_FILE = ""
     OUTBOX = "outbox"
+
+    @property
+    def fleet(self):
+        return fleet_id(self.cfg["server"], self.cfg["topic"])
 
     def __init__(self, name, home=None, transport=None):
         self.name = name
@@ -924,7 +944,7 @@ class Worker(Node):
                 "lease_seen": 0, "rehello_at": None, "rehello_tries": 0,
                 "last_completed_order_id": None, "done_ids": [],
                 "outbox": [], "seen_ids": {}, "mp": {}, "notes": [],
-                "human_inbox": [], "plain_outbox": []}
+                "human_inbox": [], "plain_outbox": [], "orch_seen": False}
 
     def init_state(self):
         """(Re)join: fresh instance id; any older instance gets superseded."""
@@ -941,6 +961,7 @@ class Worker(Node):
             return
         if fr.frm != "ORCH":
             return
+        st["orch_seen"] = True       # any valid ORCH frame, incl. LEASE
         if fr.type in FENCED:
             ok, raised = fence_lease(st, fr.body)
             if not ok:
@@ -959,6 +980,13 @@ class Worker(Node):
             self.on_order(st, fr)
         elif fr.type == "CANCEL":
             self.on_cancel(st, fr)
+
+    def join_failed(self, st):
+        d = {"state": "JOIN_FAILED", "fleet": self.fleet,
+             "relay": self.cfg["server"], "topic_tail": self.cfg["topic"][-4:]}
+        if not st.get("orch_seen"):
+            d["hint"] = "no ORCH seen on this fleet: check the token"
+        return d
 
     def on_join_ack(self, st, fr):
         b = fr.body
@@ -1323,7 +1351,7 @@ class Worker(Node):
             if st["state"] == "SUPERSEDED":
                 return 4, {"state": "SUPERSEDED"}
             if st["state"] == "JOIN_FAILED":
-                return 5, {"state": "JOIN_FAILED"}
+                return 5, self.join_failed(st)
             if self.human_ready(st):
                 h = self.pop_human()
                 h["kind"] = "human"
@@ -1341,7 +1369,7 @@ class Worker(Node):
 
     def order_out(self, st, o):
         d = dict(o)
-        d.update({"inst": st["inst"], "gen": st["gen"]})
+        d.update({"inst": st["inst"], "gen": st["gen"], "fleet": self.fleet})
         return d
 
     def handoff(self, o):
@@ -2454,17 +2482,40 @@ def out(obj):
 
 def cmd_mint(a):
     print(mint_token(a.server, os.environ.get("CT_BEARER"), a.poll,
-                     a.b64))
+                     a.b64, a.format))
     return 0
+
+
+def token_arg(a):
+    """The token from --token, --token-file or env CT_TOKEN (in that order)."""
+    if a.token and a.token_file:
+        raise UsageError("give --token or --token-file, not both")
+    tok = a.token
+    if a.token_file:
+        try:
+            with open(a.token_file) as f:
+                tok = f.read()
+        except (OSError, UnicodeDecodeError) as e:
+            raise CtError("cannot read token file %s: %s" % (a.token_file, e))
+    elif tok is None:
+        tok = os.environ.get("CT_TOKEN")
+    if tok is None:
+        raise UsageError("no token: use --token, --token-file or env CT_TOKEN")
+    return tok.strip()
 
 
 def cmd_join(a):
     if not HANDLE_RE.match(a.name):
         raise CtError("bad handle")
-    cfg = decode_token(a.token)
+    tok = token_arg(a)
+    cfg = decode_token(tok)
+    if tok.startswith("ct1_"):
+        sys.stderr.write("ct: warning: this ct1_ token has no check, so a damaged "
+                         "copy cannot be told apart: run ct mint for a ct2_ token\n")
+    fleet = fleet_id(cfg["server"], cfg["topic"])
     if a.server:
         cfg["server"] = a.server.rstrip("/")
-    home = home_for(a.name, fleet_id(cfg["server"], cfg["topic"]))
+    home = home_for(a.name, fleet)
     if a.bearer or os.environ.get("CT_BEARER"):
         cfg["bearer"] = a.bearer or os.environ["CT_BEARER"]
     if a.poll:
@@ -2479,19 +2530,20 @@ def cmd_join(a):
         n = Orch(a.name, home)
         with n.store.txn():
             pass
-        out({"joined": "ORCH", "home": home})
+        out({"joined": "ORCH", "fleet": fleet, "home": home})
     elif a.name == "OP":
         n = Op(a.name, home)
         with n.store.txn():
             pass
-        out({"joined": "OP", "home": home})
+        out({"joined": "OP", "fleet": fleet, "home": home})
     else:
         if not WORKER_RE.match(a.name):
             raise CtError("bad worker handle")
         w = Worker(a.name, home)
         st = w.init_state()
-        out({"joined": a.name, "inst": st["inst"], "state": "JOINING",
-             "home": home})
+        out({"joined": a.name, "fleet": fleet, "inst": st["inst"],
+             "state": "JOINING", "home": home})
+        sys.stderr.write("joined fleet %s\n" % fleet)
     return 0
 
 
@@ -2523,6 +2575,7 @@ def orch_next():
 def cmd_next(a):
     w = Worker(a.name)
     code, d = w.next_order(a.timeout, a.resume_active, a.abandon_active)
+    d.setdefault("fleet", w.fleet)
     if code == EXIT["NO_ORDER"]:
         d["you"] = a.name
         d["next"] = loop_cmd(a.name, a.timeout)
@@ -2531,7 +2584,9 @@ def cmd_next(a):
     nxt = {0: "./ct done --name %s --verdict OK --link <url> --note \"<short>\" "
               "# or ./ct error --name %s --reason \"<short>\"" % (a.name, a.name),
            3: "./ct next --name %s --resume-active" % a.name,
-           5: "./ct join --name %s --token <TOKEN>" % a.name,
+           5: "./ct join --name %s %s" % (a.name, "--token-file .ct-token"
+                                          if os.path.exists(".ct-token")
+                                          else "--token <TOKEN>"),
            7: "./ct reply --name %s \"<answer>\"" % a.name}
     if code != EXIT["SUPERSEDED"]:
         worker_next(w, nxt.get(code))
@@ -2597,30 +2652,42 @@ def cmd_role(a):
 
 
 def cmd_prompt(a):
-    tok = a.token or "<TOKEN>"
     get = FETCH_CT
+    tok, fleet = a.token or "<TOKEN>", ""
+    if a.token or a.token_file:
+        real = token_arg(a)
+        if a.token_file or real.startswith(("ct1_", "ct2_")):
+            cfg = decode_token(real)     # a damaged token stops here
+            fleet = " Expected fleet %s." % fleet_id(cfg["server"], cfg["topic"])
+        if a.token_file:
+            get = "%s\nprintf '%%s' '%s' > .ct-token" % (FETCH_CT, real)
+            tok = None
+        else:
+            tok = real
+    join = "--token-file .ct-token" if tok is None else "--token %s" % tok
     if a.runner:
         agent = a.runner
         cmd = AGENTS.get(agent) or agent
         print("Run these in a shell (keep it alive with tmux or systemd):\n"
-              "%s\n./ct join --name %s --token %s%s\n"
-              "./ct run-worker --name %s --cmd '%s'"
-              % (get, a.name, tok, " --poll" if a.poll else "", a.name, cmd))
+              "%s\n./ct join --name %s %s%s\n"
+              "./ct run-worker --name %s --cmd '%s'%s"
+              % (get, a.name, join, " --poll" if a.poll else "", a.name, cmd,
+                 fleet))
     else:
         wait = a.wait or DEFAULT_WAIT
         tool = (" Set the tool timeout of every ./ct next call to at least %d ms "
                 "(the wait plus 30 s); a shorter tool timeout kills the call."
                 % tool_timeout_ms(wait)) if wait > DEFAULT_WAIT else ""
         print("You are worker %s in a read-only ChatTalk test. %s Run: %s\n"
-              "Run: ./ct join --name %s --token %s%s ; then run ./ct role worker and obey it.\n"
+              "Run: ./ct join --name %s %s%s ; then run ./ct role worker and obey it.%s\n"
               "Write these 3 lines into AGENTS.md or CLAUDE.md in your working folder "
               "(ct never writes it):\n%s\n"
               "Loop forever: ./ct next --name %s --timeout %d -> do the order read-only -> "
               "answer ONLY with ./ct done / ./ct error (a chat reply does not count) -> "
               "./ct next again.%s Every ct command ends with a line NEXT: <command>: run it. "
               "%s %s Result line under run-worker: %s"
-              % (a.name, FIRST_RULE.replace("<NAME>", a.name), get, a.name, tok,
-                 " --poll" if a.poll else "", contract_text(a.name, wait), a.name,
+              % (a.name, FIRST_RULE.replace("<NAME>", a.name), get, a.name, join,
+                 " --poll" if a.poll else "", fleet, contract_text(a.name, wait), a.name,
                  wait, tool, RECOVERY.replace("<NAME>", a.name),
                  HUMAN_RULE.replace("ct ", "./ct ").replace("<NAME>", a.name),
                  RESULT_FORMAT))
@@ -2734,7 +2801,7 @@ def cmd_orch_status(a):
         workers[k] = dict(v)
         if "last_seen" in v:
             workers[k]["last_seen_age"] = int(t - v["last_seen"])
-    out({"text": Orch.status_text(st), "workers": workers,
+    out({"fleet": Orch("ORCH").fleet, "text": Orch.status_text(st), "workers": workers,
          "attempts": atts, "lease": {"role": st.get("lease_role"),
                                      "epoch": st.get("lease", 0),
                                      "orch": st.get("orch_inst")}})
@@ -2803,9 +2870,13 @@ def build_parser():
                    help="force base64 on the relay (WAF-filtered relays)")
     g.add_argument("--no-b64", dest="b64", action="store_false",
                    help="force plain frames")
+    s.add_argument("--format", choices=("ct2", "ct1"), default="ct2",
+                   help="ct2 (checked, default) or ct1 for clients older than 1.5")
     s = add("join", "join a fleet as a handle (ORCH, OP or a worker name)")
     s.add_argument("--name", required=True, help="handle to join as, e.g. W1")
-    s.add_argument("--token", required=True, help="the ct1_ token from ct mint")
+    s.add_argument("--token", help="the token from ct mint (ct2_ or ct1_)")
+    s.add_argument("--token-file", help="read the token from this file "
+                   "(or env CT_TOKEN): no retyping")
     s.add_argument("--server", help="use this relay URL instead of the token's")
     s.add_argument("--bearer", help="relay bearer token (or env CT_BEARER)")
     s.add_argument("--poll", action="store_true",
@@ -2848,7 +2919,9 @@ def build_parser():
     s.add_argument("which", choices=["worker", "orch"], help="which role to print")
     s = add("prompt", "print a ready prompt or setup for a worker agent")
     s.add_argument("--name", required=True, help="worker handle, e.g. CODEX")
-    s.add_argument("--token", help="the ct1_ token (default: a <TOKEN> placeholder)")
+    s.add_argument("--token", help="the token (default: a <TOKEN> placeholder)")
+    s.add_argument("--token-file", help="read the token from this file; the prompt "
+                   "saves it to .ct-token once and joins with --token-file")
     s.add_argument("--poll", action="store_true",
                    help="relay has no streaming: add --poll to the join line")
     s.add_argument("--wait", type=wait_arg, help="opt in to a longer `ct next` wait "
