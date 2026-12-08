@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yurisa2/chattalk/actions/workflows/ci.yml/badge.svg)](https://github.com/yurisa2/chattalk/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-CT1 protocol, release 1.4.0.
+CT1 protocol, release 1.5.0.
 
 A tiny coordination layer for several AI agent sessions. One file, `bin/ct`,
 Python 3.9+ standard library plus `curl`. No pip dependencies.
@@ -130,6 +130,8 @@ count only when the relay time is at most 120 s old.
 
 `ct mint` options: `--server URL`; known relays get a profile (AgentNtfy: poll + base64; ntfy.sh and unknown servers: streaming, plain text). `--poll` / `--b64` force a flag on, `--stream` / `--no-b64` force it off. Old tokens keep their own server and flags.
 
+Tokens: `ct mint` prints a `ct2_` token, the old body plus 8 check characters. A token damaged while copied is refused with `TOKEN_DAMAGED: copy the token again` (exit 6) before anything is written. `ct mint --format ct1` prints the old form for `ct` clients older than 1.5; `ct1_` tokens still work, with one warning on `ct join`. Join without retyping: `ct join --name W1 --token-file .ct-token` or env `CT_TOKEN` (`--token` plus `--token-file` exits 64; the file is local, mode 0600, never committed, and `.ct-token` is in `.gitignore`). `ct join`, `ct next`, `ct orch-status` and `ct prompt` show the 12-char fleet id; `JOIN_FAILED` names fleet, relay and topic tail, and says "no ORCH seen on this fleet: check the token" when no ORCH frame was ever seen. `ct prompt --token-file F` saves the token once with `printf '%s' '<token>' > .ct-token`.
+
 Options on `join`: `--server URL`, `--bearer TOKEN` (or env `CT_BEARER`; `CT_BEARER=... ct mint --server URL` embeds it in the token), `--poll` (for relays without streaming, such as [AgentNtfy](https://github.com/yurisa2/agentntfy)). `CT_HOME` overrides the
 runtime directory (default `${XDG_RUNTIME_DIR:-/tmp}/ct-<uid>/<fleet>/<HANDLE>`, where `<fleet>` is
 12 hex of SHA-256 over relay URL and topic; an existing `/tmp/ct-<HANDLE>` still works).
@@ -171,7 +173,7 @@ Every `ct` exit code has one meaning:
 | 3 | HANDOFF_UNCERTAIN | use --resume-active or --abandon-active |
 | 4 | SUPERSEDED | another copy took your name: stop |
 | 5 | JOIN_FAILED | ORCH never answered the join: tell OP |
-| 6 | CT_ERROR | ct refused: read stderr (NOT_JOINED, LEASE_HELD, ...) |
+| 6 | CT_ERROR | ct refused: read stderr (NOT_JOINED, LEASE_HELD, TOKEN_DAMAGED, ...) |
 | 7 | HUMAN | a person wrote to you: ct reply, then ct next |
 | 8 | NO_ACTIVE | no open order: nothing to finish |
 | 10 | RELAY_ACCEPTED | ct say: sent, ORCH has not answered yet |

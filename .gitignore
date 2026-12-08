@@ -4,3 +4,4 @@ __pycache__/
 .bearer
 .serena/
 .opencode/
+.ct-token

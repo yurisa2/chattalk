@@ -89,7 +89,7 @@ def run_cli(args, env):
 
 def test_cli_end_to_end_and_quota_exit_code(relay, tmp_path):
     tok = run_cli(["mint", "--server", relay.url], {}).stdout.strip()
-    assert tok.startswith("ct1_")
+    assert tok.startswith("ct2_")
     homes = {}
     for name in ("OP", "ORCH", "W1"):
         homes[name] = str(tmp_path / ("ct-" + name))
