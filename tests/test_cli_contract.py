@@ -79,7 +79,7 @@ def test_pending_publish_exits_1(ct, relay, tmp_path):
         st["gen"] = 1
     relay.faults.append({"kind": "500", "match": "|RESULT|"})
     r = run_cli(["done", "--name", "W1"], h["W1"])
-    assert r.returncode == 1 and json.loads(r.stdout)["pending"] is True
+    assert r.returncode == 1 and json.loads(r.stdout.splitlines()[0])["pending"] is True
 
 
 def test_a_bug_exits_70_with_one_line(tmp_path):
@@ -103,7 +103,7 @@ def test_exit_7_for_a_human_line_through_the_cli(relay, tmp_path):
     relay.post_human("@W1 hello there")
     r = run_cli(["next", "--name", "W1", "--timeout", "3"], h["W1"])
     assert r.returncode == 7, r.stderr
-    d = json.loads(r.stdout)
+    d = json.loads(r.stdout.splitlines()[0])
     assert d["kind"] == "human" and d["text"] == "hello there"
 
 

@@ -17,7 +17,7 @@ def test_result_event_and_status_carry_note(world, ct, capsys, monkeypatch):
     monkeypatch.setenv("CT_HOME", orch.home)
     ct.cmd_orch_status(None)
     import json
-    out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    out = json.loads(capsys.readouterr().out.strip().splitlines()[-2])
     assert out["attempts"][oid]["note"] == "N1"
 
 
@@ -31,7 +31,7 @@ def test_status_shows_error_reason(world, ct, capsys, monkeypatch):
     monkeypatch.setenv("CT_HOME", orch.home)
     ct.cmd_orch_status(None)
     import json
-    out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    out = json.loads(capsys.readouterr().out.strip().splitlines()[-2])
     assert out["attempts"][oid]["reason"] == "boom"
 
 

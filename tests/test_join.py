@@ -45,12 +45,12 @@ def test_lost_join_ack_retry_and_buffered_order(world, ct, clock):
 def test_hello_backoff_schedule_and_give_up(world, ct, clock):
     w = world.node(ct.Worker, "W1")
     sent = []
-    for step in (0, 15, 30, 60, 60, 60):
+    for step in (0, 15, 30, 60, 60, 60, 60):    # tries at 0, 15, 45, 105, then 225
         clock.advance(step)
         w.maybe_hello()
         sent.append(w.store.read()["hello_tries"])
-    assert sent == [1, 2, 3, 4, 5, 5]
-    assert w.store.read()["state"] == "JOIN_FAILED"
+    assert sent == [1, 2, 3, 4, 4, 5, 5]
+    assert w.store.read()["state"] == "JOINING"      # no give-up after 5 tries
     # too early: nothing new is queued
     w2 = world.node(ct.Worker, "W2")
     w2.maybe_hello()
@@ -109,3 +109,42 @@ def test_order_for_old_instance_is_ignored(world, ct):
     world.feed(w, forged)
     assert all(o["oid"] != "zzz" for o in w.store.read()["queue"])
     del wire
+
+
+def test_hello_every_120s_while_waiting(world, ct, clock):
+    w = world.node(ct.Worker, "W1")
+    times = []
+    for i in range(0, 1200, 5):                      # 20 minutes in 5 s steps
+        before = w.store.read()["hello_tries"]
+        w.maybe_hello()
+        if w.store.read()["hello_tries"] > before:
+            times.append(i)
+        clock.advance(5)
+    assert times[:4] == [0, 15, 45, 105]
+    gaps = [b - a for a, b in zip(times[3:], times[4:])]
+    assert gaps and all(g == 120 for g in gaps)
+
+
+def test_patrol_orch_answers_after_5_minutes_no_exit_5(world, ct, clock):
+    orch = world.node(ct.Orch, "ORCH")
+    w = world.node(ct.Worker, "W1")
+    for _ in range(60):                              # 5 minutes with no ORCH reading
+        w.maybe_hello()
+        clock.advance(5)
+    assert w.store.read()["state"] == "JOINING"
+    world.cycle(w, orch, w)
+    assert w.store.read()["state"] == "ACTIVE"
+
+
+def test_join_failed_after_30_minutes_prints_join_command(world, ct, clock, monkeypatch,
+                                                          capsys):
+    w = world.node(ct.Worker, "W1")
+    w.maybe_hello()
+    clock.advance(1799)
+    w.maybe_hello()
+    assert w.store.read()["state"] == "JOINING"
+    clock.advance(121)
+    monkeypatch.setenv("CT_HOME", w.home)
+    assert ct.main(["next", "--name", "W1", "--timeout", "1"]) == 5
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert lines[-1] == "NEXT: ./ct join --name W1 --token <TOKEN>"
