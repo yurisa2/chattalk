@@ -1,0 +1,18 @@
+## MODIFIED Requirements
+
+### Requirement: Joining
+`OP` and `ORCH` MUST NOT send HELLO. A worker handle SHALL match `[A-Z][A-Z0-9_]{1,15}`. A
+joining worker SHALL create `inst=<13-digit epoch ms>-<4hex>`, enter `JOINING` with
+`gen=null`, and send HELLO with the same `inst` and a fresh `ts` after 0, 15, 30 and 60 s, then
+every 60 s while `ct next` waits, until a matching `JOIN_ACK(inst, gen, halt_epoch)` arrives.
+`JOIN_FAILED` SHALL be reported only after 30 minutes in `JOINING` with no JOIN_ACK.
+
+#### Scenario: Lost JOIN_ACK
+- **GIVEN** ORCH accepted a HELLO but its JOIN_ACK was lost
+- **WHEN** the worker retries HELLO with the same `inst`
+- **THEN** ORCH resends JOIN_ACK with the same `gen`
+
+#### Scenario: ORCH on a 5-minute patrol
+- **GIVEN** an ORCH that reads the relay only every 5 minutes
+- **WHEN** a new worker runs `ct next --timeout 540` right after joining
+- **THEN** it is joined within one patrol and `ct next` never exits 5
