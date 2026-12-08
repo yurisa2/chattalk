@@ -23,7 +23,7 @@ import sys
 import time
 
 VERSION = "1.0"
-RELEASE = "1.3.0"
+RELEASE = "1.4.0"
 CT_BIN = os.path.realpath(__file__)
 WAKE_ON = ("CHAT", "RESULT", "ERROR", "ORPHANED", "BLOCKED_DEPENDENCY",
            "WORKER_JOINED", "STALLED", "HUMAN")
@@ -36,7 +36,7 @@ WORK_MAX = 1500
 CHAT_MAX = 3500
 CHAT_TYPES = ("CHAT", "REPLY", "ALERT")
 TYPES = frozenset("HELLO JOIN_ACK SUPERSEDE ORDER ACK RESULT ERROR CANCEL "
-                  "CONTROL CHAT REPLY ALERT LEASE".split())
+                  "CONTROL CHAT REPLY ALERT LEASE STATUS".split())
 # ntfy.sh allows ~60 requests per 5 min per IP: keep each stream open a long time
 STREAM_CHUNK = 25
 HELLO_SKEW = 120
@@ -143,6 +143,10 @@ DEFAULT_WAIT = 120          # default `ct next` wait in prompts; longer is opt-i
 TIMEOUT_MAX = 570           # so the tool timeout (N+30)*1000 stays <= 600000 ms
 JOIN_BACKOFF = (15, 30, 60)  # HELLO delays after the first try, then JOIN_RETRY
 JOIN_RETRY = 120
+STUCK_GRACE = 60            # a call is stuck after its timeout plus this many seconds
+SILENT_MIN = 1500           # silent threshold is max(SILENT_MIN, 2.5 * hb)
+SILENT_GRACE = 600          # page line first, owner ALERT this much later
+HB_RANGE = (60, 3600)
 JOIN_GIVE_UP = 1800         # JOIN_FAILED only after 30 min without JOIN_ACK
 # One source for the rules that must survive a compaction (role text and prompt).
 FIRST_RULE = ("A request that is not an order is not for you: run "
@@ -194,6 +198,8 @@ Answer OP chat: ct orch-reply --re <id> "<text>"
 Answer a person on the page (HUMAN): ct reply --name ORCH "<text>"
 Status: ct orch-status (shows how old each open order is).
 Stalls: ct watch [--ack-after 600] [--result-after 1800] (one STALLED event and one ALERT each).
+A worker that sent a STATUS and then goes quiet gets a page line, then an ALERT 10 minutes
+later (STALLED kind=silent). A worker stopped on purpose: ct orch-retire W.
 Verify a result yourself before you relay it.
 A worker silent for 10 minutes after an order: tell OP, re-send with --retry-of.
 After !halt do not dispatch until !resume.
@@ -510,8 +516,8 @@ def load_config(home):
 
 DEFAULT_SERVER = "https://www.sa2.com.br/agentntfy"
 RELAY_PROFILES = {
-    DEFAULT_SERVER: {"poll": True, "b64": True, "plain_max": 60000},
-    "https://ntfy.sh": {"poll": False, "b64": False, "plain_max": 4096},
+    DEFAULT_SERVER: {"poll": True, "b64": True, "plain_max": 60000, "hb": 600},
+    "https://ntfy.sh": {"poll": False, "b64": False, "plain_max": 4096, "hb": 0},
 }
 PLAIN_MAX = 4096          # unknown relays: the ntfy.sh limit
 PLAIN_PARTS = 10
@@ -1064,6 +1070,62 @@ class Worker(Node):
             h = s["human_inbox"].pop(0)
         return h
 
+    # ---- liveness ---------------------------------------------------------
+    def hb(self):
+        """Heartbeat seconds: ct join --heartbeat, else the relay profile."""
+        v = self.cfg.get("heartbeat")
+        if v is None:
+            v = RELAY_PROFILES.get(self.cfg["server"].rstrip("/"), {}).get("hb", 0)
+        return v
+
+    def status_state(self, st):
+        t = now()
+        if st.get("left"):
+            return "left", None
+        cs = st.get("call_started_at")
+        if cs is not None and t - cs > st.get("call_timeout", 0) + STUCK_GRACE:
+            return "stuck", int(t - cs)
+        return ("working" if st["active"] else "idle"), None
+
+    def queue_status(self, st):
+        state, age = self.status_state(st)
+        body = {"state": state, "inst": st["inst"], "gen": st["gen"]}
+        if st["active"]:
+            body["oid"] = st["active"]["order"]["oid"]
+        if age is not None:
+            body["age"] = age
+        st["outbox"] = [x for x in st["outbox"]      # only the newest STATUS waits
+                        if x["wire"].split("|")[5] != "STATUS"]
+        self.queue(st, self.frame("ORCH", "STATUS", body))
+        st["last_status_at"] = now()
+        return state
+
+    def maybe_status(self):
+        hb = self.hb()
+        if hb <= 0:
+            return
+        with self.store.txn() as st:
+            last = st.get("last_status_at")
+            if st["state"] != "ACTIVE" or st.get("left") or (
+                    last is not None and now() - last < hb):
+                return
+            self.queue_status(st)
+
+    def ping(self):
+        with self.store.txn() as st:
+            if st["state"] != "ACTIVE":
+                raise NotJoined("%s is not joined yet: nothing to ping" % self.name)
+            state = self.queue_status(st)
+        self.flush()
+        return state
+
+    def leave(self):
+        with self.store.txn() as st:
+            st["left"] = True
+            if st["state"] == "ACTIVE":
+                self.queue_status(st)
+        self.flush()
+
     # ---- joining ----------------------------------------------------------
     def maybe_hello(self):
         with self.store.txn() as st:
@@ -1076,7 +1138,8 @@ class Worker(Node):
                 else:
                     st["outbox"] = [x for x in st["outbox"]
                                     if x["wire"].split("|")[5] != "HELLO"]
-                    self.queue(st, self.frame("ORCH", "HELLO", {"inst": st["inst"]}))
+                    self.queue(st, self.frame("ORCH", "HELLO", {
+                        "inst": st["inst"], "hb": self.hb()}))
                     st["rehello_at"] = t + HELLO_BACKOFF[tries]
                     st["rehello_tries"] = tries + 1
                 return
@@ -1088,7 +1151,8 @@ class Worker(Node):
             if t - started >= JOIN_GIVE_UP:
                 st["state"] = "JOIN_FAILED"
                 return
-            wire = self.frame("ORCH", "HELLO", {"inst": st["inst"]})
+            wire = self.frame("ORCH", "HELLO", {"inst": st["inst"],
+                                                "hb": self.hb()})
             st["outbox"] = [x for x in st["outbox"]
                             if x["wire"].split("|")[5] != "HELLO"]
             self.queue(st, wire)
@@ -1100,6 +1164,7 @@ class Worker(Node):
     def tick(self):
         self.flush_terminal()
         self.maybe_hello()
+        self.maybe_status()
         self.flush()
 
     # ---- terminal frames ----------------------------------------------------
@@ -1215,10 +1280,21 @@ class Worker(Node):
 
     # ---- interactive mode ---------------------------------------------------
     def next_order(self, timeout=30, resume_active=False, abandon_active=False):
-        """Returns (exit_code, dict)."""
-        deadline = time.time() + (timeout or 0)
+        """Returns (exit_code, dict). The call is timed so a hung one shows as stuck."""
         with self.store.txn() as s:
+            if s.get("left"):
+                raise CtError("%s left the fleet: run ct join to come back"
+                              % self.name, "LEFT")
+            s["call_started_at"], s["call_timeout"] = now(), timeout or 0
             s["next_timeout"] = timeout
+        try:
+            return self._next_order(timeout, resume_active, abandon_active)
+        finally:
+            with self.store.txn() as s:
+                s["call_started_at"] = None
+
+    def _next_order(self, timeout, resume_active, abandon_active):
+        deadline = time.time() + (timeout or 0)
         self.tick()
         st = self.store.read()
         a = st["active"]
@@ -1486,6 +1562,8 @@ class Orch(Node):
         st["lease_renew_at"] = t + max(ttl / 3.0, 1)
         self.queue(st, self.lease_frame(st))
         if takeover:
+            for w in st["workers"].values():   # not heard yet: no alert burst
+                w["last_seen"] = int(t)
             self.queue(st, make_frame(self.key, "ORCH", "OP", "ALERT", {
                 "lease": epoch, "text": "ORCH took over, lease %d. Orders of the "
                 "previous ORCH are unknown; check them." % epoch},
@@ -1729,7 +1807,10 @@ class Orch(Node):
             return
         st["seen_ids"][fr.id] = fr.ts
         prune_seen(st["seen_ids"])
-        if fr.type == "ACK":
+        self.touch(st, fr)
+        if fr.type == "STATUS":
+            self.on_status(st, fr)
+        elif fr.type == "ACK":
             self.on_ack(st, fr)
         elif fr.type in ("RESULT", "ERROR"):
             self.on_terminal(st, fr)
@@ -1744,6 +1825,33 @@ class Orch(Node):
                 body, text = r
                 self.emit(st, "CHAT", re=body.get("hid", fr.id), text=text)
 
+    @staticmethod
+    def touch(st, fr):
+        """Any valid frame of the worker's current instance counts as heard."""
+        w = st["workers"].get(fr.frm)
+        if w and fr.type in ("ACK", "RESULT", "ERROR", "STATUS") \
+                and fr.body.get("inst") == w["inst"]:
+            w["last_seen"] = max(w.get("last_seen", 0), min(fr.ts, int(now())))
+
+    @staticmethod
+    def on_status(st, fr):
+        w = st["workers"].get(fr.frm)
+        state = fr.body.get("state")
+        if not w or fr.body.get("inst") != w["inst"] \
+                or state not in ("idle", "working", "stuck", "left"):
+            return
+        w["armed"] = True                  # only a STATUS arms the silent check
+        w["state"] = state
+        if state == "left":
+            w["left"] = True
+        if state == "stuck":
+            try:
+                w["stuck_age"] = int(fr.body.get("age", 0))
+            except ValueError:
+                w["stuck_age"] = 0
+        else:
+            w.pop("stuck_done", None)
+
     def on_hello(self, st, fr):
         name, t = fr.frm, now()
         inst = fr.body.get("inst", "")
@@ -1753,9 +1861,14 @@ class Orch(Node):
             return
         if inst in st["retired_insts"]:
             return
+        try:
+            hb = min(max(int(fr.body.get("hb", 0)), 0), HB_RANGE[1])
+        except ValueError:
+            hb = 0
         cur = st["workers"].get(name)
         if cur and cur["inst"] == inst:
             gen = cur["gen"]                    # lost JOIN_ACK: resend
+            cur["hb"] = hb
         else:
             gen = (cur["gen"] + 1) if cur else 1
             if cur:
@@ -1768,7 +1881,8 @@ class Orch(Node):
                         self.emit(st, "ORPHANED", oid=att["id"], worker=name)
                 self.queue(st, self.frame(name, "SUPERSEDE", dict({
                     "inst": cur["inst"], "gen": gen}, **self.lease_body(st))))
-            st["workers"][name] = {"inst": inst, "gen": gen, "joined": int(t)}
+            st["workers"][name] = {"inst": inst, "gen": gen, "joined": int(t),
+                                   "hb": hb, "last_seen": int(t)}
             self.emit(st, "WORKER_JOINED", worker=name, gen=gen)
         self.queue(st, self.frame(name, "JOIN_ACK", dict({
             "inst": inst, "gen": gen, "halt_epoch": st["halt_epoch"]},
@@ -1961,6 +2075,67 @@ class Orch(Node):
                 self.queue(st, w)
         self.flush()
 
+    def retire(self, name):
+        with self.store.txn() as st:
+            if name not in st["workers"]:
+                raise OrchError("unknown worker %s" % name, "UNKNOWN_WORKER")
+            st["workers"][name]["retired"] = True
+            st["workers"][name].pop("silent", None)
+
+    def silent_scan(self, st):
+        """Silent and stuck workers (see worker-liveness). Called with the state
+        open and the fleet not paused. Returns the stalls it reported."""
+        t, found = now(), []
+        busy = set(a["worker"] for a in st["attempts"].values()
+                   if a["state"] == CLAIMED and not a.get("held"))
+        for name, w in sorted(st["workers"].items()):
+            if w.get("retired") or w.get("left"):
+                continue
+            last = w.setdefault("last_seen", int(t))       # old fleets: no burst
+            age = int(t - last)
+            if w.get("state") == "stuck" and not w.get("stuck_done"):
+                w["stuck_done"] = True
+                self.stall(st, found, name, "stuck", w.get("stuck_age", age))
+            hb = w.get("hb", 0)
+            if not w.get("armed") or hb <= 0:
+                continue
+            if name in busy:                 # no_result covers an ACKed order
+                w.pop("silent", None)
+                continue
+            if age < max(SILENT_MIN, 2.5 * hb):
+                w.pop("silent", None)        # heard again: a new period
+                continue
+            sil = w.get("silent")
+            if not sil:
+                w["silent"] = {"paged_at": int(t), "alerted": False}
+                self.queue_plain(st, "@%s run ./ct next --name %s" % (name, name))
+                self.emit(st, "STALLED", worker=name, kind="silent", age=age)
+                found.append({"worker": name, "kind": "silent", "age": age})
+            elif not sil["alerted"] and t - sil["paged_at"] >= SILENT_GRACE:
+                sil["alerted"] = True
+                self.queue_alert(st, name, "silent", age)
+        return found
+
+    def queue_alert(self, st, name, kind, age):
+        self.queue(st, make_frame(
+            self.key, "ORCH", "OP", "ALERT",
+            dict({"worker": name, "kind": kind, "age": age,
+                  "text": "stalled %s %s %ds" % (name, kind, age)},
+                 **self.lease_body(st)), fid="S-" + new_id()))
+
+    def stall(self, st, found, name, kind, age):
+        self.emit(st, "STALLED", worker=name, kind=kind, age=age)
+        self.queue_alert(st, name, kind, age)
+        found.append({"worker": name, "kind": kind, "age": age})
+
+    def silent_check(self):
+        with self.store.txn() as st:
+            if st["paused"] or self.passive(st):
+                return []
+            found = self.silent_scan(st)
+        self.flush()
+        return found
+
     def watch(self, ack_after=600, result_after=1800):
         """One-shot stall check. Returns the stalls reported by this call."""
         found = []
@@ -1993,6 +2168,7 @@ class Orch(Node):
                     fid="S-" + new_id()))
                 found.append({"oid": att["id"], "worker": att["worker"],
                               "kind": kind, "age": age})
+            found.extend(self.silent_scan(st))
         self.flush()
         return found
 
@@ -2013,6 +2189,7 @@ class Orch(Node):
             self.poll(min(STREAM_CHUNK, max(1, int(deadline - time.time()))),
                       until=lambda: bool(self.store.read()["events"]))
             self.flush()
+            self.silent_check()       # after the poll: new frames count first
 
     # ---- daemon (ct run-orch) --------------------------------------------------
     @contextlib.contextmanager
@@ -2292,6 +2469,8 @@ def cmd_join(a):
         cfg["bearer"] = a.bearer or os.environ["CT_BEARER"]
     if a.poll:
         cfg["poll"] = True
+    if a.heartbeat is not None:
+        cfg["heartbeat"] = a.heartbeat
     if not os.environ.get("CT_HOME"):     # parents must be ours and 0700 too
         ensure_home(os.path.dirname(os.path.dirname(home)))
         ensure_home(os.path.dirname(home))
@@ -2375,6 +2554,28 @@ def cmd_error(a):
     out({"published": ok, "pending": not ok})
     worker_next(w, None if ok else "./ct flush --name %s" % a.name)
     return EXIT["OK"] if ok else EXIT["PENDING"]
+
+
+def cmd_ping(a):
+    w = Worker(a.name)
+    out({"pinged": True, "state": w.ping()})
+    worker_next(w)
+    return 0
+
+
+def cmd_leave(a):
+    w = Worker(a.name)
+    w.leave()
+    out({"left": a.name})
+    worker_next(w, "./ct join --name %s --token <TOKEN>" % a.name)
+    return 0
+
+
+def cmd_orch_retire(a):
+    Orch("ORCH").retire(a.worker)
+    out({"retired": a.worker})
+    orch_next()
+    return 0
 
 
 def cmd_flush(a):
@@ -2498,7 +2699,9 @@ def cmd_reply(a):
 
 
 def cmd_watch(a):
-    out({"stalled": Orch("ORCH").watch(a.ack_after, a.result_after)})
+    o = Orch("ORCH")
+    o.poll(2)               # unread STATUS frames must count before any silent alert
+    out({"stalled": o.watch(a.ack_after, a.result_after)})
     orch_next()
     return 0
 
@@ -2526,7 +2729,12 @@ def cmd_orch_status(a):
         if age is not None:
             d["age"] = age
         atts[k] = d
-    out({"text": Orch.status_text(st), "workers": st["workers"],
+    workers = {}
+    for k, v in st["workers"].items():
+        workers[k] = dict(v)
+        if "last_seen" in v:
+            workers[k]["last_seen_age"] = int(t - v["last_seen"])
+    out({"text": Orch.status_text(st), "workers": workers,
          "attempts": atts, "lease": {"role": st.get("lease_role"),
                                      "epoch": st.get("lease", 0),
                                      "orch": st.get("orch_inst")}})
@@ -2543,6 +2751,17 @@ def wait_arg(v, lo=1):
         raise argparse.ArgumentTypeError(
             "%r is not allowed: use a whole number of seconds from %d to %d"
             % (v, lo, TIMEOUT_MAX))
+    return n
+
+
+def hb_arg(v):
+    try:
+        n = int(v)
+    except ValueError:
+        n = -1
+    if n != 0 and not HB_RANGE[0] <= n <= HB_RANGE[1]:
+        raise argparse.ArgumentTypeError("%r is not allowed: use 0 or %d to %d"
+                                         % ((v,) + HB_RANGE))
     return n
 
 
@@ -2591,6 +2810,9 @@ def build_parser():
     s.add_argument("--bearer", help="relay bearer token (or env CT_BEARER)")
     s.add_argument("--poll", action="store_true",
                    help="relay has no streaming (e.g. AgentNtfy): poll with ?poll=1")
+    s.add_argument("--heartbeat", type=hb_arg, metavar="S",
+                   help="seconds between STATUS heartbeats while waiting: 0 (off) or "
+                   "%d to %d (default: AgentNtfy 600, others off)" % HB_RANGE)
     s = add("next", "worker: wait for the next order (exit 0) or human line (exit 7)")
     s.add_argument("--name", required=True, help=name_help)
     s.add_argument("--timeout", type=next_timeout_arg, default=30,
@@ -2601,6 +2823,10 @@ def build_parser():
                    help="after exit 3: continue the order that was handed off")
     g.add_argument("--abandon-active", action="store_true",
                    help="after exit 3: report that order as failed")
+    s = add("ping", "worker: send one STATUS now (use it during a long order)")
+    s.add_argument("--name", required=True, help=name_help)
+    s = add("leave", "worker: tell ORCH you stopped on purpose (no silent alert)")
+    s.add_argument("--name", required=True, help=name_help)
     s = add("done", "worker: finish the open order with a RESULT")
     s.add_argument("--name", required=True, help=name_help)
     s.add_argument("--verdict", default="OK",
@@ -2679,6 +2905,8 @@ def build_parser():
     s.add_argument("--result-after", type=int, default=1800,
                    help="seconds before a claimed order is stalled")
     s = add("orch-status", "ORCH: print workers, orders and the lease as JSON")
+    s = add("orch-retire", "ORCH: stop silent alerts for a worker stopped on purpose")
+    s.add_argument("worker", help="worker handle to retire; a new join clears it")
     return p
 
 

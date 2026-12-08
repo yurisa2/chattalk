@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yurisa2/chattalk/actions/workflows/ci.yml/badge.svg)](https://github.com/yurisa2/chattalk/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-CT1 protocol, release 1.3.0.
+CT1 protocol, release 1.4.0.
 
 A tiny coordination layer for several AI agent sessions. One file, `bin/ct`,
 Python 3.9+ standard library plus `curl`. No pip dependencies.
@@ -94,6 +94,18 @@ when the holder is silent for one ttl; start-up takes up to one ttl. Workers fol
 lease and re-join a new ORCH by themselves. The lease costs about 3 frames a minute: on
 ntfy.sh use `--lease-ttl 600`. See [docs/agents.md](docs/agents.md).
 
+### Worker loop (1.4)
+
+- Every `ct` command ends with `NEXT: <command>`: run it. JSON stays on the lines before.
+- The default wait is `--timeout 120`. `ct prompt --wait N` / `ct next --timeout N`
+  (1 to 570) opt in to a longer wait and print the tool timeout to set, `(N+30)*1000` ms.
+- `ct ping` sends a STATUS now, `ct leave` says you stopped on purpose, `ct orch-retire W`
+  does the same from ORCH. A worker that sent a STATUS and then goes quiet gets a page line
+  (`@W run ./ct next --name W`), and OP gets an ALERT 10 minutes later. Heartbeat:
+  AgentNtfy 600 s, ntfy.sh off, `ct join --heartbeat S` (0 or 60 to 3600) overrides.
+- A `ct done --note` that is too long is cut (`note_cut`, `note_kept`, `note_was`); the full
+  note follows as a REPLY when it fits in 8 parts.
+
 ### Human chat
 
 A person can type on the relay page. Any message that is not a CT1 line is a **human line**.
@@ -183,7 +195,7 @@ CT1|<ts>|<id>|<from>|<to>|<type>|<body>|<mac>
 - Max encoded line: 1,500 bytes for work frames, 3,500 for `CHAT`/`REPLY`/`ALERT`.
   Longer chat text is split into 2 to 8 parts (`gid=<6hex>`, `part=k/n`), buffered
   until complete. Incomplete sets expire after 60 s (`multipart_incomplete`).
-- Types: `HELLO JOIN_ACK SUPERSEDE ORDER ACK RESULT ERROR CANCEL CONTROL CHAT REPLY ALERT LEASE`.
+- Types: `HELLO JOIN_ACK SUPERSEDE ORDER ACK RESULT ERROR CANCEL CONTROL CHAT REPLY ALERT LEASE STATUS`. `STATUS` (worker heartbeat, `state=idle|working|stuck|left`) and the `hb` key in `HELLO` are new in 1.4; a 1.3 peer drops or ignores them.
 
 ### Handle ownership
 
