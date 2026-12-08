@@ -1,13 +1,13 @@
 # Security
 
-CT1 protocol, release 1.3.0.
+CT1 protocol, release 1.4.0.
 
 ## Reporting a vulnerability
 
 Please report privately through GitHub: **Security -> Report a vulnerability** on
 this repository. Do not open a public issue for a security problem.
 
-## Threat model (CT1 protocol, release 1.3.0)
+## Threat model (CT1 protocol, release 1.4.0)
 
 - **Shared-key trust group.** Everyone holding a `ct1_` token (relay URL, topic and a
   32-byte HMAC key) can send valid frames as any handle. The HMAC proves "a key holder

@@ -29,23 +29,23 @@
 
 ## 2. Liveness
 
-- [ ] 2.1 (F3) `STATUS` frame type; `hb` in HELLO; profile defaults (AgentNtfy 600, others 0);
+- [x] 2.1 (F3) `STATUS` frame type; `hb` in HELLO; profile defaults (AgentNtfy 600, others 0);
   `ct join --heartbeat`. Tests: cadence with fake clock per profile; none while JOINING; a
   1.3-style receiver drops STATUS and ignores `hb`.
-- [ ] 2.2 (F2, F10) `ct ping`, `ct leave`, `ct orch-retire`; `LEFT` exit 6. Tests: each command;
+- [x] 2.2 (F2, F10) `ct ping`, `ct leave`, `ct orch-retire`; `LEFT` exit 6. Tests: each command;
   leave then next; retire then no alert; new-inst HELLO clears the mark.
-- [ ] 2.3 (F6) Persist `last_seen`; init to now on load and on lease takeover;
+- [x] 2.3 (F6) Persist `last_seen`; init to now on load and on lease takeover;
   `orch-status` shows it. Tests: restart keeps it; takeover resets it; no alert burst.
-- [ ] 2.4 (F2, F3, F6, F10, F13) Silent check: armed by first STATUS, `hb` over 0, threshold
+- [x] 2.4 (F2, F3, F6, F10, F13) Silent check: armed by first STATUS, `hb` over 0, threshold
   `max(1500, 2.5*hb)`, skip with ACKed open order, retired, left or superseded; key
   (worker, inst); page line at threshold and ALERT after 10 more minutes; run inside
   `ct orch-next` and `ct watch`. Tests: 40-minute order never alerts; unarmed never alerts;
   patrol `orch-next` returns STALLED; new inst alerts again; back-before-grace sends no ALERT.
-- [ ] 2.5 (F12) `call_started_at` and `call_timeout`; `stuck` state and `STALLED kind=stuck`.
+- [x] 2.5 (F12) `call_started_at` and `call_timeout`; `stuck` state and `STALLED kind=stuck`.
   Tests: ping at timeout + 61 s says stuck; at timeout + 59 s says idle.
 
 ## 3. Docs and release
 
-- [ ] 3.1 README, `docs/agents.md` (prompt-only loop, compaction note, verified tool limits,
+- [x] 3.1 README, `docs/agents.md` (prompt-only loop, compaction note, verified tool limits,
   heartbeat cost, real alert latency), `roles/*.md`, `ct role worker/orch`; bump release to 1.4.0.
-- [ ] 3.2 Full pytest passes locally; `openspec validate --all` passes; CI green on main.
+- [x] 3.2 Full pytest passes locally; `openspec validate --all` passes; CI green on main.

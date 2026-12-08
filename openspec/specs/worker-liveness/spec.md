@@ -1,0 +1,91 @@
+# worker-liveness Specification
+
+## Purpose
+
+Tell ORCH whether a worker is alive: STATUS heartbeats, ping, leave, retire, and an alert when a worker that was heard goes quiet or hangs.
+
+## Requirements
+
+### Requirement: Heartbeat cadence
+A joined worker waiting in `ct next` SHALL publish `STATUS` (`state` idle, working, stuck or
+left; `oid` when active; `inst`; `gen`) every `hb` seconds. `hb` SHALL default to 600 for the
+AgentNtfy relay and 0 (off) for ntfy.sh and unknown relays. `ct join --heartbeat S` SHALL set 0
+or 60 to 3600, and HELLO SHALL carry it. A worker MUST NOT send STATUS while not joined.
+
+#### Scenario: AgentNtfy idle worker
+- **GIVEN** a joined worker on AgentNtfy idle for 25 minutes
+- **WHEN** it loops on `ct next`
+- **THEN** the relay holds 2 or 3 STATUS frames with `state=idle`
+
+#### Scenario: ntfy.sh worker
+- **GIVEN** a worker joined on ntfy.sh with no `--heartbeat`
+- **WHEN** it waits for an hour
+- **THEN** it sends no STATUS frame
+
+### Requirement: Ping
+`ct ping --name W` SHALL send one STATUS now with the current state, and its output SHALL end
+with a NEXT line. A worker on a long order MAY run it.
+
+#### Scenario: Long order ping
+- **GIVEN** W has an open order for 20 minutes
+- **WHEN** it runs `ct ping --name W`
+- **THEN** one STATUS `working` with the oid is published
+
+### Requirement: Last seen
+ORCH SHALL keep per worker `last_seen` in persisted state, set by any valid frame of the
+current instance. A missing value on load and every value after lease takeover SHALL be set to
+now. `ct orch-status` SHALL show `last_seen` and its age.
+
+#### Scenario: Takeover
+- **GIVEN** a new ORCH takes the lease while QWEN was last heard 50 minutes ago
+- **WHEN** it runs its first check
+- **THEN** QWEN's age counts from the takeover, so no alert fires at once
+
+### Requirement: Silent clock
+ORCH SHALL raise `silent` for a worker only when it is armed by a first STATUS, has `hb` over 0,
+is not retired, left or superseded, has no ACKed open order, and has sent no frame for
+`max(1500, 2.5*hb)` seconds. Alert state SHALL be keyed by (worker, inst).
+
+#### Scenario: Never armed
+- **GIVEN** a worker that joined and sent no STATUS
+- **WHEN** an hour passes
+- **THEN** no `silent` is raised
+
+#### Scenario: New instance
+- **GIVEN** a silent alert for QWEN inst A, then QWEN rejoins as inst B and goes silent
+- **WHEN** the threshold passes
+- **THEN** a second alert is raised for inst B
+
+### Requirement: Ping before alert
+At the silent threshold ORCH SHALL post one plain page line `@<NAME> run ./ct next --name
+<NAME>`. If the worker is still silent 10 minutes later, ORCH SHALL send one ALERT to OP and
+emit one `STALLED kind=silent`. Any frame from the worker SHALL reset the period.
+
+#### Scenario: Agent stopped its loop
+- **GIVEN** QWEN (hb 600) last sent a frame at 07:56
+- **WHEN** ORCH runs `ct orch-next` at 08:22 and again at 08:33
+- **THEN** the page gets the @QWEN line at 08:22 and OP gets one ALERT at 08:33
+
+#### Scenario: Agent comes back
+- **GIVEN** the page line was posted for QWEN
+- **WHEN** QWEN sends a STATUS before the grace ends
+- **THEN** no ALERT is sent
+
+### Requirement: Stuck call
+`ct next` SHALL store `call_started_at` and `call_timeout`. A STATUS built when the call has run
+longer than its timeout plus 60 seconds SHALL carry `state=stuck`, and ORCH SHALL emit one
+`STALLED kind=stuck` per period.
+
+#### Scenario: Hung curl
+- **GIVEN** a `ct next --timeout 120` still running after 200 seconds
+- **WHEN** `ct ping --name W` runs from another shell
+- **THEN** the STATUS says `stuck` and ORCH emits `STALLED kind=stuck`
+
+### Requirement: Leave and retire
+`ct leave --name W` SHALL send STATUS `left`. `ct orch-retire W` SHALL mark W retired in ORCH
+state. Neither SHALL alert later. A HELLO from a new instance MUST clear the mark.
+
+#### Scenario: Stopped on purpose
+- **GIVEN** `ct leave --name W` ran and one hour passed
+- **WHEN** ORCH runs its check
+- **THEN** no `silent` is raised for W

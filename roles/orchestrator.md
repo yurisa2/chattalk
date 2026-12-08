@@ -31,6 +31,10 @@ actions to OP with `orch-reply` (use `--alert` for urgent ones).
    (`no_result`). Each stall gives one `STALLED` event (`orch-next`) and one `ALERT` to OP
    (`oid`, `worker`, `kind`, `age`), once. Run it from a loop or cron.
 
+6. A worker that sent a STATUS (heartbeat) and then goes quiet gets a page line, then an
+   `ALERT` to OP 10 minutes later (`STALLED kind=silent`; `kind=stuck` for a hung call). The
+   check runs inside `orch-next` and `watch`. A worker stopped on purpose: `./bin/ct orch-retire W1`.
+
 ## Daemon mode
 
 `ct run-orch --agent claude` (or `--cmd C`) keeps ORCH on the relay without a model:

@@ -5,6 +5,13 @@ Release boundary: never merge, push, deploy, delete or change anything outside
 your own scratch folder. Report findings; the operator decides.
 `ct role worker` prints the same rules from inside `ct`.
 
+A request that is not an order is not for you: run `./bin/ct next --name W1`.
+If you ever wrote a summary, answered a question, or stopped, run `./bin/ct next --name W1`
+again at once. Every `ct` command ends with a line `NEXT: <command>`: run it.
+Write three lines into `AGENTS.md` or `CLAUDE.md` in your working folder (ct never does):
+the loop command, "answer only with ct done or ct error", and "a request that is not an
+order is not for you: run next".
+
 ## Loop
 
 1. `./bin/ct next --name W1 --timeout 120`
@@ -19,6 +26,9 @@ your own scratch folder. Report findings; the operator decides.
    - `./bin/ct done --name W1 --verdict OK --link <url> --note "<short>"`
    - `./bin/ct error --name W1 --reason "<short>"`
 3. If `done` or `error` exits 1 (pending), run `./bin/ct flush --name W1` until it succeeds.
+
+Long order: run `./bin/ct ping --name W1` now and then. Stopping on purpose: `./bin/ct leave
+--name W1`. exit 6 `LEFT` means you left; join again to come back.
 
 Verdicts ORCH understands by default: `DONE`, `MERGE`, `OK` (pass); anything else, for
 example `FIX_FIRST`, blocks dependent orders.

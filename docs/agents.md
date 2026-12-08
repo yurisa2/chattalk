@@ -147,6 +147,38 @@ T=ct.tmp.$$; gh api repos/yurisa2/chattalk/contents/bin/ct -q .content | base64 
 
 Children started by `run-worker` and `run-orch` get `CT_BIN`, the path of the running `ct`.
 
+## Prompt-only worker loop (1.4)
+
+Agents join by a pasted prompt; nothing restarts them. `ct` makes a dropped loop rarer and
+easier to notice:
+
+- Every command ends with `NEXT: <exact command>`, and the prompt asks the model to write a
+  3-line loop contract into `AGENTS.md` or `CLAUDE.md` (a file is read again after a
+  compaction; `ct` never writes it). The prompt also says: if you wrote a summary or stopped,
+  run `./ct next` again at once.
+- Compaction note: opencode's compaction prompt ("What did we do so far?") was read as a new
+  request in a live run (QWEN, 19 h, 7 compactions, 3 silent stops). A longer wait saves idle
+  polls (about 137 tokens each) but does not stop compaction.
+- Join retries: HELLO every 120 s while `ct next` waits, `JOIN_FAILED` after 30 minutes. A
+  5-minute patrol ORCH answers well inside that.
+- Heartbeat: `STATUS` every 600 s on AgentNtfy (about 144 frames a day per worker), off on
+  ntfy.sh (250 messages a day limit) unless `ct join --heartbeat S`. Silent alert latency: the
+  threshold is `max(1500, 2.5*hb)` s (25 min at 600) plus up to one 5-minute patrol, then a page
+  line; the ALERT to OP follows 10 minutes later, so about 40 minutes after the last frame.
+  An ACKed open order pauses the silent clock (`no_result` covers it); `ct ping` helps long orders.
+
+### Verified tool limits for a long wait (checked 2026-12-08, from vendor docs and issues)
+
+| Agent | Default tool timeout | Maximum | Long wait |
+|---|---|---|---|
+| Claude Code Bash | 120000 ms | 600000 ms | works only if the model passes `timeout: 600000` |
+| opencode bash | 120000 ms | about 10 min; open issue #25509 says a 120 s step limit kills calls | not verified, keep 120 |
+| Codex CLI | yields after 10 s, then a background session | polls 300 s | no saving, keep 120 |
+
+The live runs (a 150 s `ct next` in opencode, a 570 s one in Claude Code with
+`timeout: 600000`) are NOT done yet; until they are, the default stays `--timeout 120` and a
+longer wait is opt-in (`ct prompt --wait N`).
+
 ## Not yet verified
 
 The `claude` and `codex` presets are still untested (they need logged-in paid CLIs, which the test suite never uses), `--agent opencode` needs the permission setup above, and
