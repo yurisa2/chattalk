@@ -1,0 +1,29 @@
+# Tasks
+
+## 1. Worker side
+
+- [ ] 1.1 Order reprint in `ct next` while an order is active (`kind=active_order`). Tests:
+  reprint until done; done then next waits normally.
+- [ ] 1.2 One-name-per-directory guard in `ct join` and worker commands. Tests: fleet folder
+  refused; another handle's state refused; default path unchanged.
+- [ ] 1.3 Prompt: owner-voice first line, no AGENTS.md/CLAUDE.md or file steps, always `--token`.
+  Tests: text checks; old loop-contract lines gone.
+
+## 2. ORCH healing in `orch-next`
+
+- [ ] 2.1 Re-send unACKed orders after 10 min, max 3, same id. Tests with fake clock; worker runs once.
+- [ ] 2.2 LOST after retention window by relay profile; re-issue to same worker or pool; LOST
+  takes over dependents. Tests.
+- [ ] 2.3 Silent-worker handoff: cancel by oid, re-issue to pool. Tests: 11 orders moved; held
+  orders keep dependencies; an ACKed long order does not trigger it.
+
+## 3. Pool
+
+- [ ] 3.1 `orch-order --to ANY` (`pool=1`, no target instance); 1.6 workers accept. Tests.
+- [ ] 3.2 First-ACK-wins claim with a 15 s relay read; ORCH records the winner and CANCELs others;
+  re-issue to a named worker after 30 min unclaimed. Tests incl. two claimers.
+
+## 4. Docs and release
+
+- [ ] 4.1 README, docs/agents.md, roles, `ct role`; release 1.6.0.
+- [ ] 4.2 Full pytest passes; `openspec validate --all` passes; CI green on main.
