@@ -117,13 +117,18 @@ def test_role_and_prompt_carry_contract_and_recovery(ct, capsys, tmp_path, monke
     role = capsys.readouterr().out
     assert role.startswith("A request that is not an order is not for you")
     assert ct.RECOVERY in role
-    assert "AGENTS.md or CLAUDE.md" in role
+    assert "AGENTS.md" not in role and "CLAUDE.md" not in role
     assert ct.main(["prompt", "--name", "QWEN", "--token", "T"]) == 0
     p = capsys.readouterr().out
     assert "run ./ct next --name QWEN again at once" in p
     assert "Answer only with ./ct done or ./ct error." in p
     assert "Loop: ./ct next --name QWEN --timeout 120" in p
     assert os.listdir(str(tmp_path)) == []            # ct never writes the file
+    assert p.startswith("I am the owner of this ChatTalk fleet. I want you to join it as "
+                        "worker QWEN and take read-only orders until I say stop. "
+                        "You may read the ct script first.")
+    assert "never stop to talk to me" not in p
+    assert "AGENTS.md" not in p and "CLAUDE.md" not in p and "write" not in p.lower()
 
 
 # ---- 1.6 note auto-fit -------------------------------------------------------------
@@ -227,5 +232,5 @@ def test_kill_after_print_started_is_still_uncertain(world, ct, monkeypatch, cap
     monkeypatch.setattr(ct.sys, "stdout", orig)
     assert w.store.read()["active"]["print_started"] is True
     code, lines = run(ct, capsys, "next", "--name", "W1", "--timeout", "0")
-    assert code == 3
-    assert lines[-1] == "NEXT: ./ct next --name W1 --resume-active"
+    assert code == 0 and json.loads(lines[0])["kind"] == "active_order"
+    assert lines[-1].startswith("NEXT: ./ct done --name W1")

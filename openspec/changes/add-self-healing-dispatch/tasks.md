@@ -2,11 +2,11 @@
 
 ## 1. Worker side
 
-- [ ] 1.1 Order reprint in `ct next` while an order is active (`kind=active_order`). Tests:
+- [x] 1.1 Order reprint in `ct next` while an order is active (`kind=active_order`). Tests:
   reprint until done; done then next waits normally.
-- [ ] 1.2 One-name-per-directory guard in `ct join` and worker commands. Tests: fleet folder
+- [x] 1.2 One-name-per-directory guard in `ct join` and worker commands. Tests: fleet folder
   refused; another handle's state refused; default path unchanged.
-- [ ] 1.3 Prompt: owner-voice first line, no AGENTS.md/CLAUDE.md or file steps, always `--token`.
+- [x] 1.3 Prompt: owner-voice first line, no AGENTS.md/CLAUDE.md or file steps, always `--token`.
   Tests: text checks; old loop-contract lines gone.
 
 ## 2. ORCH healing in `orch-next`
@@ -28,7 +28,7 @@
 - [ ] 4.1 ORCH state follows orders: ACK sets working; CLAIMED shows working in orch-status,
   STALLED and refill; idle only after a STATUS newer than the last RESULT/ERROR; late old STATUS
   ignored. Tests for each scenario.
-- [ ] 4.2 Worker sends STATUS working with the oid right after its ACK. Test: relay order ACK then STATUS.
+- [x] 4.2 Worker sends STATUS working with the oid right after its ACK. Test: relay order ACK then STATUS.
 
 ## 5. Fleet roster
 

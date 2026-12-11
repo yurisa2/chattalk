@@ -94,12 +94,14 @@ def test_spawner_end_to_end_and_cancel_kills_process_group(world, ct, tmp_path):
     assert world.relay.count("RESULT") == 0 and world.relay.count("ERROR") == 0
 
 
-def test_interactive_uncertain_exit_3_then_resume_or_abandon(world, ct, capsys):
+def test_interactive_active_order_is_reprinted_then_abandon(world, ct, capsys):
     orch, w, oid = prepare(world, ct)
     crash_after(w, "HANDED_OFF")
     w2 = restart(world, ct, w)
-    code, d = w2.next_order(timeout=1)
-    assert code == 3 and d["state"] == "HANDOFF_UNCERTAIN" and d["oid"] == oid
+    for _ in range(2):                               # reprinted until done
+        code, d = w2.next_order(timeout=1)
+        assert code == 0 and d["kind"] == "active_order" and d["oid"] == oid
+        assert d["task"] and "focus" in d
     assert w2.store.read()["active"] is not None     # nothing silently changed
     assert world.relay.count("ERROR") == 0
     code, d = w2.next_order(timeout=1, resume_active=True)
@@ -113,11 +115,21 @@ def test_interactive_uncertain_exit_3_then_resume_or_abandon(world, ct, capsys):
     assert len(errors(world)) == 1
 
 
-def test_interactive_launching_is_uncertain(world, ct):
+def test_interactive_launching_is_reprinted(world, ct):
     orch, w, oid = prepare(world, ct)
     crash_after(w, "LAUNCHING")
     code, d = restart(world, ct, w).next_order(timeout=1)
-    assert code == 3
+    assert code == 0 and d["kind"] == "active_order"
+
+
+def test_done_ends_the_reprint(world, ct):
+    orch, w, oid = prepare(world, ct)
+    crash_after(w, "HANDED_OFF")
+    w2 = restart(world, ct, w)
+    assert w2.next_order(timeout=1)[0] == 0
+    assert w2.finish("RESULT", {"verdict": "OK"})
+    code, d = w2.next_order(timeout=0)
+    assert code == 2 and d["state"] == "NO_ORDER"
 
 
 def test_interactive_normal_flow_prints_order_once(world, ct, capsys):
