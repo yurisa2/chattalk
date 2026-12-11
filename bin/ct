@@ -2973,7 +2973,7 @@ def show_roster(o, e, actions, silent_after):
         e["actions"] = actions
     out(e)
     for line in roster_lines(rows, dead) + ["ACTION " + x for x in actions or []]:
-        sys.stdout.write(line + "\n")
+        sys.stderr.write(line + "\n")      # stdout keeps its JSON-then-NEXT shape
 
 
 def cmd_orch_next(a):
@@ -3080,7 +3080,7 @@ def cmd_orch_status(a):
          "lease": {"role": st.get("lease_role"), "epoch": st.get("lease", 0),
                    "orch": st.get("orch_inst")}})
     for line in roster_lines(rows, dead):
-        sys.stdout.write(line + "\n")
+        sys.stderr.write(line + "\n")
     orch_next()
     return 0
 

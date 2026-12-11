@@ -359,8 +359,8 @@ def test_claimed_order_shows_working_whatever_the_status(world, ct, clock):
 # ---- 5 roster in the CLI ---------------------------------------------------------------------------
 def run(ct, capsys, *argv):
     code = ct.main(list(argv))
-    lines = capsys.readouterr().out.strip().splitlines()
-    return code, lines
+    cap = capsys.readouterr()
+    return code, cap.out.strip().splitlines() + cap.err.strip().splitlines()
 
 
 def test_orch_status_lists_zero_order_worker(world, ct, clock, monkeypatch, capsys):
@@ -389,7 +389,7 @@ def test_orch_next_prints_roster_dead_and_actions(world, ct, clock, monkeypatch,
                             "paste a fresh prompt for RAKU"]
     assert "ACTION SILENT RAKU 27h: 9 orders moved to pool; ask owner to paste a fresh " \
         "prompt for RAKU" in lines
-    assert lines[-1] == "NEXT: ct orch-next"
+    assert "NEXT: ct orch-next" in lines
 
 
 def test_orch_next_no_action_when_nothing_to_do(world, ct, clock, monkeypatch, capsys):
