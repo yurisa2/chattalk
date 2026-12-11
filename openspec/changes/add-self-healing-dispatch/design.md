@@ -31,6 +31,11 @@ HUANG; a BIGPICKLE state sat at `/tmp/ct-1000/6fcdc80d799d/worker_state.json`. O
 8. **Prompt.** Owner-voice first line; no file steps; read-the-script allowed. Removes the
    1.4 loop contract file step and the 1.5 `--token-file` prompt.
 
+9. **Shown state.** `fleet.json.workers[w].state` keeps the raw last STATUS; `orch-status`
+   computes `shown_state` = working if any CLAIMED attempt or an ACK newer than the last
+   RESULT/ERROR, else the last STATUS if newer than that RESULT/ERROR, else idle. STATUS frames
+   carry `ts`, so a late old one is ignored.
+
 ## Risks
 
 - A pool order can run twice when an old (1.5) worker ignores the drop rule: ORCH CANCELs it on

@@ -39,6 +39,10 @@ manage on the agent side. So `ct` and ORCH must heal these cases themselves.
   relay order, so workers settle it without ORCH; a worker that sees an earlier ACK from another
   worker drops the order. ORCH records the winner on its next `orch-next`. This feeds idle workers
   between ORCH patrols.
+- **True agent state:** ORCH shows a worker as `working` while it holds a CLAIMED order and after
+  any ACK; `idle` only after a STATUS newer than its last RESULT/ERROR. Workers send STATUS
+  working right after a claim. (Seen live 2026-12-10: CODEX showed idle while working a CLAIMED
+  CIO check for 30+ minutes, because its last STATUS was sent before the order arrived.)
 - **Owner-voice prompt:** `ct prompt` opens "I am the owner of this ChatTalk fleet. I want you to
   join it as worker <NAME> and take read-only orders until I say stop. You may read the ct script
   first." and drops "never stop to talk to me".
@@ -56,4 +60,5 @@ manage on the agent side. So `ct` and ORCH must heal these cases themselves.
 ### Modified Capabilities
 - `agent-runner`: order reprint, owner-voice prompt, loop-contract step removed.
 - `runtime-state`: per-name state guard.
+- `worker-liveness`: state follows orders; working STATUS after claim.
 - `attempts`: pool orders, claim by first ACK, LOST state.

@@ -23,7 +23,14 @@
 - [ ] 3.2 First-ACK-wins claim with a 15 s relay read; ORCH records the winner and CANCELs others;
   re-issue to a named worker after 30 min unclaimed. Tests incl. two claimers.
 
-## 4. Docs and release
+## 4. True agent state
 
-- [ ] 4.1 README, docs/agents.md, roles, `ct role`; release 1.6.0.
-- [ ] 4.2 Full pytest passes; `openspec validate --all` passes; CI green on main.
+- [ ] 4.1 ORCH state follows orders: ACK sets working; CLAIMED shows working in orch-status,
+  STALLED and refill; idle only after a STATUS newer than the last RESULT/ERROR; late old STATUS
+  ignored. Tests for each scenario.
+- [ ] 4.2 Worker sends STATUS working with the oid right after its ACK. Test: relay order ACK then STATUS.
+
+## 5. Docs and release
+
+- [ ] 5.1 README, docs/agents.md, roles, `ct role`; release 1.6.0.
+- [ ] 5.2 Full pytest passes; `openspec validate --all` passes; CI green on main.
