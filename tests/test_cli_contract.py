@@ -140,7 +140,7 @@ def test_reply_for_standby_orch_is_refused(relay, tmp_path, ct):
 def test_banner_shows_the_release_not_v1_0(ct):
     out = run_cli(["--help"]).stdout
     assert "release %s" % ct.RELEASE in out and "v1.0" not in out
-    assert ct.RELEASE == "1.5.0"
+    assert ct.RELEASE == "1.6.0"
     assert "v1.0" not in read("bin", "ct").split('"""')[1]
 
 

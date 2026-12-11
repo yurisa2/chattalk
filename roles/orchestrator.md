@@ -6,7 +6,9 @@ actions to OP with `orch-reply` (use `--alert` for urgent ones).
 
 ## Loop
 
-1. `./bin/ct orch-next --timeout 60` prints one JSON event (exit 2 = nothing yet).
+1. `./bin/ct orch-next --timeout 60 [--silent-after 60]` heals the fleet, then prints one JSON
+   event (exit 2 = nothing yet) with `roster`, `dead` and `actions`, then `ROSTER`/`ACTION`
+   lines. Follow each `ACTION` line as written. `orch-order --to ANY` sends to the shared pool.
    Events:
    - `WORKER_JOINED`: a worker joined
    - `RESULT`: a worker finished an order

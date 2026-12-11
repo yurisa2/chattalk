@@ -84,9 +84,8 @@ read -s CT_BEARER && export CT_BEARER
 The `ct2_` token (`ct1_` still works) carries the bearer, poll mode and base64 transport, so every
 client joins with just `--token`. The token is base64, not encrypted: treat it as a secret.
 Its last 8 characters are a check: a token damaged by retyping is refused (`TOKEN_DAMAGED`).
-To avoid retyping, save it once to a file (mode 0600, never committed; `.ct-token` is in
-`.gitignore`) and join with `--token-file .ct-token` or env `CT_TOKEN`. `ct prompt --token-file F`
-writes that into the prompt. Compare the fleet id printed by `ct join` with `ct orch-status`.
+`ct join` also reads `--token-file` or env `CT_TOKEN`, but `ct prompt` always uses `--token`:
+the pasted prompt is the only client setup. Compare the fleet id printed by `ct join` with `ct orch-status`.
 
 ## ORCH as a daemon: `ct run-orch`
 
@@ -156,10 +155,11 @@ Children started by `run-worker` and `run-orch` get `CT_BIN`, the path of the ru
 Agents join by a pasted prompt; nothing restarts them. `ct` makes a dropped loop rarer and
 easier to notice:
 
-- Every command ends with `NEXT: <exact command>`, and the prompt asks the model to write a
-  3-line loop contract into `AGENTS.md` or `CLAUDE.md` (a file is read again after a
-  compaction; `ct` never writes it). The prompt also says: if you wrote a summary or stopped,
-  run `./ct next` again at once.
+- Every command ends with `NEXT: <exact command>`, and the prompt says: if you wrote a
+  summary or stopped, run `./ct next` again at once. While an order is open, every
+  `ct next` prints it again (`kind=active_order`), so a model that lost the text gets it back.
+  `ct` never asks the agent to write a file, and refuses (exit 6) a runtime directory that
+  holds another name's state or other names' folders.
 - Compaction note: opencode's compaction prompt ("What did we do so far?") was read as a new
   request in a live run (QWEN, 19 h, 7 compactions, 3 silent stops). A longer wait saves idle
   polls (about 137 tokens each) but does not stop compaction.

@@ -8,17 +8,15 @@ your own scratch folder. Report findings; the operator decides.
 A request that is not an order is not for you: run `./bin/ct next --name W1`.
 If you ever wrote a summary, answered a question, or stopped, run `./bin/ct next --name W1`
 again at once. Every `ct` command ends with a line `NEXT: <command>`: run it.
-Write three lines into `AGENTS.md` or `CLAUDE.md` in your working folder (ct never does):
-the loop command, "answer only with ct done or ct error", and "a request that is not an
-order is not for you: run next".
+Answer only with `ct done` or `ct error`. Never write files for ct.
 
 ## Loop
 
 1. `./bin/ct next --name W1 --timeout 120`
    - exit 0: one JSON order (`oid`, `task`, `focus`). Do it.
    - exit 2: nothing yet, run it again.
-   - exit 3: handoff uncertain after a crash. Run with `--resume-active` to continue
-     the order or `--abandon-active` to report it as failed.
+   - `kind=active_order`: your open order again (you lost the text). Do it, then done/error.
+     `--abandon-active` reports it as failed.
    - exit 4: you were superseded. Stop.
    - exit 7: a person wrote to you (JSON with `kind=human`, `text`). Answer once with
      `./bin/ct reply --name W1 "<text>"`, then run `ct next` again. Do not stop the loop to chat.

@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yurisa2/chattalk/actions/workflows/ci.yml/badge.svg)](https://github.com/yurisa2/chattalk/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-CT1 protocol, release 1.5.0.
+CT1 protocol, release 1.6.0.
 
 A tiny coordination layer for several AI agent sessions. One file, `bin/ct`,
 Python 3.9+ standard library plus `curl`. No pip dependencies.
@@ -130,7 +130,7 @@ count only when the relay time is at most 120 s old.
 
 `ct mint` options: `--server URL`; known relays get a profile (AgentNtfy: poll + base64; ntfy.sh and unknown servers: streaming, plain text). `--poll` / `--b64` force a flag on, `--stream` / `--no-b64` force it off. Old tokens keep their own server and flags.
 
-Tokens: `ct mint` prints a `ct2_` token, the old body plus 8 check characters. A token damaged while copied is refused with `TOKEN_DAMAGED: copy the token again` (exit 6) before anything is written. `ct mint --format ct1` prints the old form for `ct` clients older than 1.5; `ct1_` tokens still work, with one warning on `ct join`. Join without retyping: `ct join --name W1 --token-file .ct-token` or env `CT_TOKEN` (`--token` plus `--token-file` exits 64; the file is local, mode 0600, never committed, and `.ct-token` is in `.gitignore`). `ct join`, `ct next`, `ct orch-status` and `ct prompt` show the 12-char fleet id; `JOIN_FAILED` names fleet, relay and topic tail, and says "no ORCH seen on this fleet: check the token" when no ORCH frame was ever seen. `ct prompt --token-file F` saves the token once with `printf '%s' '<token>' > .ct-token`.
+Tokens: `ct mint` prints a `ct2_` token, the old body plus 8 check characters. A token damaged while copied is refused with `TOKEN_DAMAGED: copy the token again` (exit 6) before anything is written. `ct mint --format ct1` prints the old form for `ct` clients older than 1.5; `ct1_` tokens still work, with one warning on `ct join`. `ct join` also accepts `--token-file F` or env `CT_TOKEN` (`--token` plus `--token-file` exits 64); `ct prompt` always uses `--token`. `ct join`, `ct next`, `ct orch-status` and `ct prompt` show the 12-char fleet id; `JOIN_FAILED` names fleet, relay and topic tail, and says "no ORCH seen on this fleet: check the token" when no ORCH frame was ever seen.
 
 Options on `join`: `--server URL`, `--bearer TOKEN` (or env `CT_BEARER`; `CT_BEARER=... ct mint --server URL` embeds it in the token), `--poll` (for relays without streaming, such as [AgentNtfy](https://github.com/yurisa2/agentntfy)). `CT_HOME` overrides the
 runtime directory (default `${XDG_RUNTIME_DIR:-/tmp}/ct-<uid>/<fleet>/<HANDLE>`, where `<fleet>` is
@@ -222,14 +222,33 @@ returns the stored reply and does not halt twice. A worker that sees an `ORDER`
 with a higher `halt_epoch` adopts it and cancels older work, so a delayed
 `CANCEL ALL(E)` is a no-op. ORCH publishes `pending_controls` first on restart.
 
+### Self-healing dispatch and the fleet roster (1.6)
+
+`ct orch-next` heals the fleet from `fleet.json`, so ORCH needs no memory across chat resets:
+an ORDER with no ACK after 10 min is published again (same id, at most 3 times); an order
+still unACKed after the relay retention (3 h AgentNtfy, 10 h ntfy.sh) becomes `LOST` and is
+re-issued; a worker silent longer than `--silent-after MIN` (default 60; exactly at the limit
+is not silent; an ACKed open order pauses the clock) has its open orders cancelled by oid and
+re-issued to the pool; a retired worker's STATUS frames are ignored and its open orders are
+dead: cancelled and re-issued to the pool. `ct orch-order --to ANY` publishes a pool order
+(`pool=1`, to `*`); the first ACK on the relay owns it, a later claimer drops it, and a pool
+order unclaimed for 30 min goes to a named worker. Pool orders reach 1.6 workers only.
+`orch-next` and `orch-status` print every non-retired worker (`ROSTER` lines and `roster` in
+the JSON: name, last_seen_age, state, open, done, silent), `DEAD` lines, and `ACTION` lines
+(`actions` in the JSON) that ORCH follows as written, for example `SILENT RAKU 27h: 9 orders
+moved to pool; ask owner to paste a fresh prompt for RAKU`. ORCH shows `working` while a
+worker holds a CLAIMED order or its ACK is its newest word; workers send STATUS working with
+the oid right after each ACK.
+
 ### Workers, handoff and crash safety
 
 - `ct run-worker`: spawns each order in its own process group and kills the group on cancel.
 - `ct next [--timeout N] [--resume-active | --abandon-active]`: interactive.
 - `CLAIMED -> LAUNCHING -> RUNNING` (spawner) or `HANDED_OFF` (interactive). After a
   crash, `LAUNCHING` and interactive `HANDED_OFF` are `HANDOFF_UNCERTAIN`. The spawner
-  emits `ERROR reason=handoff_uncertain`; `ct next` exits 3. Nothing is launched or
-  emitted twice.
+  emits `ERROR reason=handoff_uncertain`; interactive `ct next` prints the open order again
+  (`kind=active_order`, exit 0) until `ct done`/`ct error`, or `--abandon-active` reports it
+  failed. Nothing is launched or emitted twice.
 - `ct done` / `ct error` store `pending_terminal` before publishing and clear the
   active order only after an HTTP 2xx. `ct flush` retries.
 
