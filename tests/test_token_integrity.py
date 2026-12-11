@@ -137,21 +137,15 @@ def test_join_failed_no_hint_when_lease_seen(world, ct, clock):
     assert code == 5 and d["fleet"] and "hint" not in d
 
 
-def test_prompt_token_file_and_fleet(relay, ct, tmp_path):
+def test_prompt_fleet_and_no_token_file(relay, ct, tmp_path):
     tok = run_cli(["mint", "--server", relay.url]).stdout.strip()
     f = tmp_path / "fleet.tok"
     f.write_text(tok + "\n")
     cfg = ct.decode_token(tok)
     fleet = ct.fleet_id(cfg["server"], cfg["topic"])
-    r = run_cli(["prompt", "--name", "BIGPICKLE", "--token-file", str(f)])
-    assert r.returncode == 0
-    assert "printf '%%s' '%s' > .ct-token" % tok in r.stdout
-    assert "./ct join --name BIGPICKLE --token-file .ct-token" in r.stdout
-    assert "Expected fleet %s" % fleet in r.stdout
+    assert run_cli(["prompt", "--name", "BIGPICKLE", "--token-file", str(f)]).returncode == 64
     plain = run_cli(["prompt", "--name", "X", "--token", tok]).stdout
     assert "--token %s" % tok in plain and "Expected fleet %s" % fleet in plain
     assert ".ct-token" not in plain
     bad = run_cli(["prompt", "--name", "X", "--token", tok[:-1] + ("a" if tok[-1] != "a" else "b")])
     assert bad.returncode == 6 and "TOKEN_DAMAGED" in bad.stderr
-    both = run_cli(["prompt", "--name", "X", "--token", tok, "--token-file", str(f)])
-    assert both.returncode == 64

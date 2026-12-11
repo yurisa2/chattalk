@@ -258,7 +258,7 @@ def test_human_line_comes_after_done_and_before_next_order(world, ct):
     w.poll(1)
     assert w.store.read()["human_inbox"][0]["text"] == "status?"
     code, o = w.next_order(timeout=0)          # order A still open: no human line
-    assert code == 3
+    assert code == 0 and o["kind"] == "active_order"
     assert w.finish("RESULT", {"verdict": "OK"})
     code, h = w.next_order(timeout=0)
     assert code == 7

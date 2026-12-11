@@ -153,6 +153,9 @@ SILENT_GRACE = 600          # page line first, owner ALERT this much later
 HB_RANGE = (60, 3600)
 JOIN_GIVE_UP = 1800         # JOIN_FAILED only after 30 min without JOIN_ACK
 # One source for the rules that must survive a compaction (role text and prompt).
+OWNER_LINE = ("I am the owner of this ChatTalk fleet. I want you to join it as worker "
+              "<NAME> and take read-only orders until I say stop. You may read the ct "
+              "script first.")
 FIRST_RULE = ("A request that is not an order is not for you: run "
               "./ct next --name <NAME>.")
 RECOVERY = ("If you ever wrote a summary, answered a question, or stopped, run "
@@ -182,7 +185,7 @@ If done or error says pending (exit 1), run: ct flush --name <NAME>
 Loop: ct next --name <NAME> --timeout 120 -> do the order -> ct done or ct error -> ct next.
 Every ct command ends with a line NEXT: <command>. Run that command next.
 %(recovery)s
-Write these 3 lines into AGENTS.md or CLAUDE.md in your working folder (ct never writes it):
+Rules:
 %(contract)s
 %(human)s
 Last output line when you run under run-worker: %(fmt)s
@@ -436,6 +439,27 @@ def check_dir(path):
         raise CtError("runtime dir not owned by current uid: %s" % path)
     if stat.S_IMODE(st.st_mode) != 0o700:
         raise CtError("runtime dir must be mode 0700: %s" % path)
+
+
+def check_one_name(home, name):
+    """One handle per runtime directory: refuse another handle's worker state, or a
+    fleet-level folder that holds other handles' directories."""
+    try:
+        with open(os.path.join(home, "worker_state.json"), "rb") as f:
+            other = json.loads(f.read().decode("utf-8")).get("name")
+    except (OSError, ValueError, AttributeError):
+        other = None
+    if other and other != name:
+        raise CtError("%s is the state of %s, not %s: use your own folder"
+                      % (home, other, name))
+    try:
+        kids = [d for d in sorted(os.listdir(home))
+                if os.path.exists(os.path.join(home, d, "config.json"))]
+    except OSError:
+        kids = []
+    if kids:
+        raise CtError("%s is a fleet folder (holds %s), not the folder of %s"
+                      % (home, ", ".join(kids), name))
 
 
 def check_file_private(path):
@@ -745,6 +769,7 @@ class Node(object):
     def __init__(self, name, home=None, transport=None):
         self.name = name
         self.home = home or home_for(name)
+        check_one_name(self.home, name)
         try:
             self.cfg = load_config(self.home)
         except FileNotFoundError:
@@ -1300,6 +1325,7 @@ class Worker(Node):
         st["active"] = {"order": o, "h": "CLAIMED"}
         self.queue(st, self.frame("ORCH", "ACK", {
             "oid": o["oid"], "inst": st["inst"], "gen": st["gen"]}))
+        self.queue_status(st)          # working + oid now, not at the next ct next
         return o
 
     def can_claim(self, st):
@@ -1334,15 +1360,14 @@ class Worker(Node):
                         "redelivered %s" % a["order"]["oid"]])[-50:]
                 return 0, self.handoff(a["order"])
             if a["h"] in ("LAUNCHING", "HANDED_OFF"):
-                if resume_active:
-                    with self.store.txn() as s:
-                        s["active"]["h"] = "HANDED_OFF"
-                    return 0, self.order_out(self.store.read(), a["order"])
                 if abandon_active:
                     self.finish("ERROR", {"reason": "handoff_uncertain"})
-                else:
-                    return 3, {"state": "HANDOFF_UNCERTAIN",
-                               "oid": a["order"]["oid"]}
+                else:                     # lost the text? print the order again
+                    with self.store.txn() as s:
+                        s["active"]["h"] = "HANDED_OFF"
+                    d = self.order_out(self.store.read(), a["order"])
+                    d["kind"] = "active_order"
+                    return 0, d
             elif a["h"] == "CLAIMED":
                 return 0, self.handoff(a["order"])
         while True:
@@ -2522,6 +2547,7 @@ def cmd_join(a):
         cfg["poll"] = True
     if a.heartbeat is not None:
         cfg["heartbeat"] = a.heartbeat
+    check_one_name(home, a.name)
     if not os.environ.get("CT_HOME"):     # parents must be ours and 0700 too
         ensure_home(os.path.dirname(os.path.dirname(home)))
         ensure_home(os.path.dirname(home))
@@ -2584,9 +2610,7 @@ def cmd_next(a):
     nxt = {0: "./ct done --name %s --verdict OK --link <url> --note \"<short>\" "
               "# or ./ct error --name %s --reason \"<short>\"" % (a.name, a.name),
            3: "./ct next --name %s --resume-active" % a.name,
-           5: "./ct join --name %s %s" % (a.name, "--token-file .ct-token"
-                                          if os.path.exists(".ct-token")
-                                          else "--token <TOKEN>"),
+           5: "./ct join --name %s --token <TOKEN>" % a.name,
            7: "./ct reply --name %s \"<answer>\"" % a.name}
     if code != EXIT["SUPERSEDED"]:
         worker_next(w, nxt.get(code))
@@ -2654,17 +2678,11 @@ def cmd_role(a):
 def cmd_prompt(a):
     get = FETCH_CT
     tok, fleet = a.token or "<TOKEN>", ""
-    if a.token or a.token_file:
-        real = token_arg(a)
-        if a.token_file or real.startswith(("ct1_", "ct2_")):
-            cfg = decode_token(real)     # a damaged token stops here
+    if a.token:
+        if tok.startswith(("ct1_", "ct2_")):
+            cfg = decode_token(tok)      # a damaged token stops here
             fleet = " Expected fleet %s." % fleet_id(cfg["server"], cfg["topic"])
-        if a.token_file:
-            get = "%s\nprintf '%%s' '%s' > .ct-token" % (FETCH_CT, real)
-            tok = None
-        else:
-            tok = real
-    join = "--token-file .ct-token" if tok is None else "--token %s" % tok
+    join = "--token %s" % tok
     if a.runner:
         agent = a.runner
         cmd = AGENTS.get(agent) or agent
@@ -2678,15 +2696,15 @@ def cmd_prompt(a):
         tool = (" Set the tool timeout of every ./ct next call to at least %d ms "
                 "(the wait plus 30 s); a shorter tool timeout kills the call."
                 % tool_timeout_ms(wait)) if wait > DEFAULT_WAIT else ""
-        print("You are worker %s in a read-only ChatTalk test. %s Run: %s\n"
+        print("%s %s Run: %s\n"
               "Run: ./ct join --name %s %s%s ; then run ./ct role worker and obey it.%s\n"
-              "Write these 3 lines into AGENTS.md or CLAUDE.md in your working folder "
-              "(ct never writes it):\n%s\n"
+              "Rules:\n%s\n"
               "Loop forever: ./ct next --name %s --timeout %d -> do the order read-only -> "
               "answer ONLY with ./ct done / ./ct error (a chat reply does not count) -> "
               "./ct next again.%s Every ct command ends with a line NEXT: <command>: run it. "
               "%s %s Result line under run-worker: %s"
-              % (a.name, FIRST_RULE.replace("<NAME>", a.name), get, a.name, join,
+              % (OWNER_LINE.replace("<NAME>", a.name),
+                 FIRST_RULE.replace("<NAME>", a.name), get, a.name, join,
                  " --poll" if a.poll else "", fleet, contract_text(a.name, wait), a.name,
                  wait, tool, RECOVERY.replace("<NAME>", a.name),
                  HUMAN_RULE.replace("ct ", "./ct ").replace("<NAME>", a.name),
@@ -2920,8 +2938,6 @@ def build_parser():
     s = add("prompt", "print a ready prompt or setup for a worker agent")
     s.add_argument("--name", required=True, help="worker handle, e.g. CODEX")
     s.add_argument("--token", help="the token (default: a <TOKEN> placeholder)")
-    s.add_argument("--token-file", help="read the token from this file; the prompt "
-                   "saves it to .ct-token once and joins with --token-file")
     s.add_argument("--poll", action="store_true",
                    help="relay has no streaming: add --poll to the join line")
     s.add_argument("--wait", type=wait_arg, help="opt in to a longer `ct next` wait "
