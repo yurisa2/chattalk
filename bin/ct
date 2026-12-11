@@ -23,7 +23,7 @@ import sys
 import time
 
 VERSION = "1.0"
-RELEASE = "1.5.0"
+RELEASE = "1.6.0"
 CT_BIN = os.path.realpath(__file__)
 WAKE_ON = ("CHAT", "RESULT", "ERROR", "ORPHANED", "BLOCKED_DEPENDENCY",
            "WORKER_JOINED", "STALLED", "HUMAN")
@@ -151,6 +151,13 @@ STUCK_GRACE = 60            # a call is stuck after its timeout plus this many s
 SILENT_MIN = 1500           # silent threshold is max(SILENT_MIN, 2.5 * hb)
 SILENT_GRACE = 600          # page line first, owner ALERT this much later
 HB_RANGE = (60, 3600)
+RETAIN_DEFAULT = 10800      # seconds a relay keeps messages (unknown relays: 3 h)
+RESEND_AFTER, RESEND_MAX = 600, 3     # unACKed ORDER: publish again, same id
+POOL_UNCLAIMED = 1800       # a pool order nobody claimed goes to a named worker
+LOST_SEEN = 1500            # a LOST order returns to its worker if seen this recently
+HEAL_MAX = 20               # moves per orch-next pass
+SILENT_AFTER_MIN = 60       # roster SILENT threshold in minutes
+POOL_WAIT = 15              # seconds a pool claimer reads the relay for an earlier ACK
 JOIN_GIVE_UP = 1800         # JOIN_FAILED only after 30 min without JOIN_ACK
 # One source for the rules that must survive a compaction (role text and prompt).
 OWNER_LINE = ("I am the owner of this ChatTalk fleet. I want you to join it as worker "
@@ -197,7 +204,10 @@ Exit codes of every ct command:
 
 ROLE_ORCH = """ROLE: ORCH (read-only). You coordinate workers and propose actions to OP.
 You never merge, push, deploy or delete. Put no secrets in orders; share links.
-Loop: ct orch-next --timeout 60 prints one JSON event. Events:
+Loop: ct orch-next --timeout 60 heals the fleet, then prints one JSON event with roster,
+dead and actions, then ROSTER and ACTION lines: follow each ACTION line as written
+(a SILENT worker needs a fresh pasted prompt from the owner). --silent-after MIN (default 60).
+ct orch-order --to ANY sends an order to the shared pool. Events:
 %(events)s
 Dispatch: ct orch-order --to W --task VERIFY --focus "<what>"
   optional: --id X  --after A,B  --unblock-on DONE,MERGE,OK  --retry-of X
@@ -544,8 +554,10 @@ def load_config(home):
 
 DEFAULT_SERVER = "https://www.sa2.com.br/agentntfy"
 RELAY_PROFILES = {
-    DEFAULT_SERVER: {"poll": True, "b64": True, "plain_max": 60000, "hb": 600},
-    "https://ntfy.sh": {"poll": False, "b64": False, "plain_max": 4096, "hb": 0},
+    DEFAULT_SERVER: {"poll": True, "b64": True, "plain_max": 60000, "hb": 600,
+                     "retain": 10800},
+    "https://ntfy.sh": {"poll": False, "b64": False, "plain_max": 4096, "hb": 0,
+                        "retain": 36000},
 }
 PLAIN_MAX = 4096          # unknown relays: the ntfy.sh limit
 PLAIN_PARTS = 10
@@ -981,7 +993,29 @@ class Worker(Node):
         return self.store.read()
 
     # ---- frame handling ---------------------------------------------------
+    def note_pool_ack(self, st, fr):
+        """Every worker reads the one relay in one order: the first ACK for a pool
+        order is the owner. A later claimer drops the order."""
+        oid = fr.body.get("oid")
+        mine = [o for o in st["queue"] if o.get("pool") and o["oid"] == oid]
+        a = st["active"]
+        act = a and a["order"].get("pool") and a["order"]["oid"] == oid
+        if not mine and not act:
+            return
+        pa = st.setdefault("pool_acks", {}).setdefault(oid, {})
+        if fr.frm == self.name:
+            pa["own"] = True
+        elif not pa.get("own"):
+            pa["lost"] = True
+            st["queue"] = [o for o in st["queue"] if o["oid"] != oid]
+        if len(st["pool_acks"]) > 50:
+            for k in list(st["pool_acks"])[:-50]:
+                del st["pool_acks"][k]
+
     def handle(self, st, fr):
+        if fr.type == "ACK" and fr.to == "ORCH":
+            self.note_pool_ack(st, fr)
+            return
         if fr.frm == self.name or fr.to not in (self.name, "*"):
             return
         if fr.frm != "ORCH":
@@ -1032,13 +1066,16 @@ class Worker(Node):
 
     def on_order(self, st, fr):
         b = fr.body
+        pool = b.get("pool") == "1" and fr.to == "*"
         try:
             o = {"oid": fr.id, "task": b["task"], "focus": b.get("focus", ""),
-                 "target_inst": b["target_inst"],
-                 "target_gen": int(b["target_gen"]),
+                 "target_inst": st["inst"] if pool else b["target_inst"],
+                 "target_gen": -1 if pool else int(b["target_gen"]),
                  "halt_epoch": int(b["halt_epoch"])}
         except (KeyError, ValueError):
             return
+        if pool:
+            o["pool"] = True
         if o["target_inst"] != st["inst"]:
             return
         if st["state"] == "JOINING":
@@ -1048,6 +1085,8 @@ class Worker(Node):
         self.accept_order(st, o)
 
     def accept_order(self, st, o):
+        if o.get("pool"):
+            o["target_gen"] = st["gen"]
         if st["state"] != "ACTIVE" or o["target_gen"] != st["gen"]:
             return
         known = [x["oid"] for x in st["queue"]] + st["done_ids"]
@@ -1328,6 +1367,26 @@ class Worker(Node):
         self.queue_status(st)          # working + oid now, not at the next ct next
         return o
 
+    def pool_won(self, oid):
+        """After ACKing a pool order: read the relay up to POOL_WAIT s for an earlier
+        ACK of another worker. False = drop the order, send no RESULT."""
+        deadline = time.time() + POOL_WAIT
+        while True:
+            pa = self.store.read().get("pool_acks", {}).get(oid, {})
+            if pa.get("lost"):
+                with self.store.txn() as s:
+                    a = s["active"]
+                    if a and a["order"]["oid"] == oid:
+                        s["active"] = None
+                    s["done_ids"] = (s["done_ids"] + [oid])[-200:]
+                    self.queue_status(s)
+                self.flush()
+                return False
+            if pa.get("own") or time.time() >= deadline:
+                return True
+            self.poll(1, until=lambda: bool(
+                self.store.read().get("pool_acks", {}).get(oid)))
+
     def can_claim(self, st):
         return (st["state"] == "ACTIVE" and st["queue"] and not st["active"]
                 and not st["pending_terminal"])
@@ -1385,6 +1444,8 @@ class Worker(Node):
                 with self.store.txn() as s:
                     o = self.claim(s)
                 self.flush()
+                if o.get("pool") and not self.pool_won(o["oid"]):
+                    continue
                 return 0, self.handoff(o)
             if time.time() >= deadline:
                 return 2, {"state": "NO_ORDER"}
@@ -1498,6 +1559,8 @@ class Worker(Node):
                 o = self.claim(s)
             s["active"]["h"] = "LAUNCHING"        # persisted before spawn
         self.flush()
+        if o.get("pool") and not self.pool_won(o["oid"]):
+            return
         runs = os.path.join(self.home, "runs")
         os.makedirs(runs, 0o700, exist_ok=True)
         outp = os.path.join(runs, "%s.out" % o["oid"])
@@ -1558,6 +1621,56 @@ class Worker(Node):
 # --------------------------------------------------------------------------
 # ORCH
 # --------------------------------------------------------------------------
+def fmt_age(sec):
+    return "%dh" % (sec // 3600) if sec >= 3600 else "%dm" % (sec // 60)
+
+
+def shown_state(w, claimed):
+    """working while an order is CLAIMED or an ACK is the newest word; the last STATUS
+    if newer than the last RESULT/ERROR; else idle. Ties: ACK, then STATUS, then done."""
+    if claimed:
+        return "working"
+    ack, sts, done = w.get("ack_at", 0), w.get("status_at", 0), w.get("done_at", 0)
+    if ack and ack >= sts and ack > done:
+        return "working"
+    if sts and sts >= done:
+        return w.get("state", "idle")
+    return "idle"
+
+
+def fleet_roster(st, t, silent_after=SILENT_AFTER_MIN):
+    """All non-retired workers, from fleet.json alone (ORCH keeps no memory)."""
+    rows = []
+    for name, w in sorted(st["workers"].items()):
+        if w.get("retired"):
+            continue
+        mine = [a for a in st["attempts"].values() if a["worker"] == name]
+        claimed = any(a["state"] == CLAIMED and not a.get("held") for a in mine)
+        age = int(t - w.get("last_seen", t))
+        rows.append({"name": name, "last_seen_age": age,
+                     "state": shown_state(w, claimed),
+                     "open": sum(1 for a in mine if a["state"] < TERMINAL),
+                     "done": sum(1 for a in mine if a["outcome"] == "RESULT"),
+                     "silent": age > silent_after * 60 and not w.get("left")
+                     and not claimed})
+    return rows
+
+
+def dead_orders(st):
+    return [{"worker": a["worker"], "oid": a["id"]}
+            for a in sorted(st["attempts"].values(), key=lambda a: a["seq"])
+            if a["state"] < TERMINAL and a["worker"] != "*"
+            and st["workers"].get(a["worker"], {}).get("retired")]
+
+
+def roster_lines(rows, dead):
+    out_ = ["ROSTER %-12s %-8s seen %-5s open %-3d done %-3d%s" % (
+        r["name"], r["state"], fmt_age(r["last_seen_age"]), r["open"], r["done"],
+        "  SILENT" if r["silent"] else "") for r in rows]
+    out_ += ["DEAD %s %s" % (d["worker"], d["oid"]) for d in dead]
+    return out_
+
+
 class Orch(Node):
     STATE_FILE = "fleet.json"
     OUTBOX = "pending_controls"
@@ -1697,6 +1810,12 @@ class Orch(Node):
         att.update(kw)
 
     def build_order(self, st, att):
+        if att.get("pool"):               # any joined worker may claim it
+            att["halt_epoch"] = st["halt_epoch"]
+            att["wire"] = make_frame(self.key, "ORCH", "*", "ORDER", {
+                "task": att["task"], "focus": att["focus"], "pool": "1",
+                "halt_epoch": st["halt_epoch"], **self.lease_body(st)}, fid=att["id"])
+            return True
         w = st["workers"].get(att["worker"])
         if not w:
             return False
@@ -1771,7 +1890,10 @@ class Orch(Node):
                 raise OrchError("bad or duplicate order id", "BAD_ID")
             if st["paused"]:
                 raise OrchError("fleet is paused", "PAUSED")
-            if to not in st["workers"]:
+            pool = to == "ANY"
+            if pool and not any(not w.get("retired") for w in st["workers"].values()):
+                raise OrchError("no worker for the pool", "UNKNOWN_WORKER")
+            if not pool and to not in st["workers"]:
                 raise OrchError("unknown worker %s" % to, "UNKNOWN_WORKER")
             if not re.match(r"^[A-Z][A-Z0-9_]{0,31}$", task):
                 raise OrchError("bad task", "BAD_TASK")
@@ -1788,9 +1910,12 @@ class Orch(Node):
                         self.queue(st, make_frame(self.key, "ORCH", orig["worker"],
                                                   "CANCEL", {"oid": retry_of,
                                                              **self.lease_body(st)}))
-            att = {"id": oid, "seq": len(st["attempts"]), "worker": to, "task": task, "focus": focus,
+            att = {"id": oid, "seq": len(st["attempts"]), "worker": "*" if pool else to,
+                   "task": task, "focus": focus,
                    "state": DISPATCHING, "deps": deps, "held": bool(deps),
                    "unblock_on": list(unblock_on), "wire": None, "outcome": None}
+            if pool:
+                att["pool"] = True
             if not deps:
                 if not self.build_order(st, att):
                     raise OrchError("unknown worker", "UNKNOWN_WORKER")
@@ -1882,7 +2007,7 @@ class Orch(Node):
     def touch(st, fr):
         """Any valid frame of the worker's current instance counts as heard."""
         w = st["workers"].get(fr.frm)
-        if w and fr.type in ("ACK", "RESULT", "ERROR", "STATUS") \
+        if w and not w.get("retired") and fr.type in ("ACK", "RESULT", "ERROR", "STATUS") \
                 and fr.body.get("inst") == w["inst"]:
             w["last_seen"] = max(w.get("last_seen", 0), min(fr.ts, int(now())))
 
@@ -1890,11 +2015,12 @@ class Orch(Node):
     def on_status(st, fr):
         w = st["workers"].get(fr.frm)
         state = fr.body.get("state")
-        if not w or fr.body.get("inst") != w["inst"] \
+        if not w or w.get("retired") or fr.body.get("inst") != w["inst"] \
                 or state not in ("idle", "working", "stuck", "left"):
             return
         w["armed"] = True                  # only a STATUS arms the silent check
         w["state"] = state
+        w["status_at"] = min(fr.ts, int(now()))
         if state == "left":
             w["left"] = True
         if state == "stuck":
@@ -1951,7 +2077,19 @@ class Orch(Node):
         return att
 
     def on_ack(self, st, fr):
+        att = st["attempts"].get(fr.body.get("oid", ""))
+        w = st["workers"].get(fr.frm)
+        if att and att.get("pool") and att["state"] < TERMINAL and w \
+                and fr.body.get("inst") == w["inst"]:
+            if att["worker"] == "*":          # first ACK on the relay owns it
+                att.update({"worker": fr.frm, "inst": w["inst"], "gen": w["gen"]})
+            elif att["worker"] != fr.frm:     # a later claimer: stop it
+                self.queue(st, make_frame(self.key, "ORCH", fr.frm, "CANCEL", {
+                    "oid": att["id"], **self.lease_body(st)}))
+                return
         att = self.match_attempt(st, fr)
+        if att and w and not w.get("retired"):
+            w["ack_at"] = min(fr.ts, int(now()))
         if att and att["state"] < TERMINAL:
             self.advance(att, CLAIMED)
             t = now()                      # ORCH's clock only; worker ts untrusted
@@ -1962,6 +2100,9 @@ class Orch(Node):
         att = self.match_attempt(st, fr)
         if not att or att["state"] >= TERMINAL:
             return
+        w = st["workers"].get(fr.frm)
+        if w:
+            w["done_at"] = min(fr.ts, int(now()))
         if fr.type == "RESULT":
             self.terminate(st, att, "RESULT", verdict=fr.body.get("verdict", ""),
                            link=fr.body.get("link", ""), note=fr.body.get("note", ""))
@@ -2168,6 +2309,108 @@ class Orch(Node):
                 sil["alerted"] = True
                 self.queue_alert(st, name, "silent", age)
         return found
+
+    # ---- self-healing (runs inside orch-next) -----------------------------------
+    def lost_after(self):
+        return RELAY_PROFILES.get(self.cfg["server"].rstrip("/"), {}).get(
+            "retain", RETAIN_DEFAULT)
+
+    def drop_attempt(self, st, att, outcome, **kw):
+        """End an open attempt and tell its worker (or the pool) to stop it."""
+        self.terminate(st, att, outcome, **kw)
+        self.queue(st, make_frame(self.key, "ORCH", att["worker"], "CANCEL", {
+            "oid": att["id"], **self.lease_body(st)}))
+
+    def reissue(self, st, old, to):
+        """A new attempt with the old task and focus; dependents follow it."""
+        oid = "o" + secrets.token_hex(4)
+        old["retried_by"] = oid
+        att = {"id": oid, "seq": len(st["attempts"]),
+               "worker": "*" if to == "ANY" else to, "task": old["task"],
+               "focus": old["focus"], "state": DISPATCHING, "deps": [],
+               "held": False, "unblock_on": list(DEFAULT_UNBLOCK), "wire": None,
+               "outcome": None}
+        if to == "ANY":
+            att["pool"] = True
+        self.build_order(st, att)
+        st["attempts"][oid] = att
+        return oid
+
+    @staticmethod
+    def open_orders(st, name):
+        return [a for a in sorted(st["attempts"].values(), key=lambda a: a["seq"])
+                if a["worker"] == name and a["state"] < TERMINAL and not a.get("held")]
+
+    def heal(self, silent_after=SILENT_AFTER_MIN):
+        """One bounded healing pass. Returns the action lines for ORCH."""
+        actions, t = [], now()
+        with self.store.txn() as st:
+            if st["paused"] or self.passive(st):
+                return actions
+            budget = HEAL_MAX
+            for name, w in sorted(st["workers"].items()):
+                dead = bool(w.get("retired"))
+                age = int(t - w.setdefault("last_seen", int(t)))
+                busy = any(a["state"] == CLAIMED for a in self.open_orders(st, name))
+                if not dead and (w.get("left") or busy or age <= silent_after * 60):
+                    continue          # an ACKed long order pauses the silent clock
+                moved = 0
+                for att in self.open_orders(st, name):
+                    if budget <= 0:
+                        break
+                    self.drop_attempt(st, att, "CANCELLED",
+                                      reason="dead" if dead else "silent")
+                    self.reissue(st, att, "ANY")
+                    moved += 1
+                    budget -= 1
+                if dead:
+                    if moved:
+                        actions.append("DEAD %s: %d orders cancelled and moved to pool"
+                                       % (name, moved))
+                else:
+                    actions.append("SILENT %s %s: %s; ask owner to paste a fresh "
+                                   "prompt for %s" % (name, fmt_age(age), (
+                                       "%d orders moved to pool" % moved) if moved
+                                       else "no open orders", name))
+            live = [n for n, w in st["workers"].items()
+                    if not w.get("retired") and not w.get("left")
+                    and t - w.get("last_seen", t) <= silent_after * 60]
+            for att in sorted(st["attempts"].values(), key=lambda a: a["seq"]):
+                if budget <= 0 or att["state"] != DISPATCHED or att.get("held"):
+                    continue
+                since = att.get("dispatched_at", t)
+                if att.get("pool") and att["worker"] == "*":
+                    if t - since >= POOL_UNCLAIMED and live:
+                        to = min(live, key=lambda n: len(self.open_orders(st, n)))
+                        self.drop_attempt(st, att, "CANCELLED", reason="unclaimed")
+                        self.reissue(st, att, to)
+                        actions.append("POOL %s unclaimed %s: re-issued to %s"
+                                       % (att["id"], fmt_age(int(t - since)), to))
+                        budget -= 1
+                    continue
+                if t - since > self.lost_after():
+                    w = st["workers"].get(att["worker"], {})
+                    seen = t - w.get("last_seen", 0) <= LOST_SEEN
+                    to = att["worker"] if seen else "ANY"
+                    self.drop_attempt(st, att, "LOST")
+                    self.reissue(st, att, to)
+                    actions.append("LOST %s (%s, %s): re-issued to %s" % (
+                        att["id"], att["worker"], fmt_age(int(t - since)),
+                        "pool" if to == "ANY" else to))
+                    budget -= 1
+            for att in st["attempts"].values():
+                if att["state"] == DISPATCHED and att.get("wire") and not att.get("held") \
+                        and att.get("resent", 0) < RESEND_MAX \
+                        and t - att.get("last_pub", att.get("dispatched_at", t)) \
+                        >= RESEND_AFTER:
+                    self.queue(st, att["wire"])       # same id: workers run it once
+                    att["resent"] = att.get("resent", 0) + 1
+                    att["last_pub"] = t
+                    actions.append("RESENT %s to %s (try %d)" % (
+                        att["id"], att["worker"], att["resent"]))
+            self.eval_deps(st)
+        self.flush()
+        return actions
 
     def queue_alert(self, st, name, kind, age):
         self.queue(st, make_frame(
@@ -2721,16 +2964,28 @@ def cmd_say(a):
             "RELAY_REJECTED": EXIT["RELAY_REJECTED"]}[r["state"]]
 
 
+def show_roster(o, e, actions, silent_after):
+    """Roster and action lines: in the JSON event and as text lines under it."""
+    st = o.store.read()
+    rows, dead = fleet_roster(st, now(), silent_after), dead_orders(st)
+    e["roster"], e["dead"] = rows, dead
+    if actions is not None:
+        e["actions"] = actions
+    out(e)
+    for line in roster_lines(rows, dead) + ["ACTION " + x for x in actions or []]:
+        sys.stderr.write(line + "\n")      # stdout keeps its JSON-then-NEXT shape
+
+
 def cmd_orch_next(a):
     o = Orch("ORCH")
+    o.require_lease(o.store.read())
+    o.recover()
+    o.poll(2)                    # new frames count before any healing
+    actions = o.heal(a.silent_after)
     e = o.next_event(a.timeout)
-    if e is None:
-        out({"event": "NONE"})
-        orch_next()
-        return EXIT["NO_ORDER"]
-    out(e)
+    show_roster(o, e or {"event": "NONE"}, actions, a.silent_after)
     orch_next()
-    return 0
+    return 0 if e else EXIT["NO_ORDER"]
 
 
 def cmd_orch_order(a):
@@ -2819,10 +3074,13 @@ def cmd_orch_status(a):
         workers[k] = dict(v)
         if "last_seen" in v:
             workers[k]["last_seen_age"] = int(t - v["last_seen"])
+    rows, dead = fleet_roster(st, t, getattr(a, "silent_after", SILENT_AFTER_MIN)), dead_orders(st)
     out({"fleet": Orch("ORCH").fleet, "text": Orch.status_text(st), "workers": workers,
-         "attempts": atts, "lease": {"role": st.get("lease_role"),
-                                     "epoch": st.get("lease", 0),
-                                     "orch": st.get("orch_inst")}})
+         "attempts": atts, "roster": rows, "dead": dead,
+         "lease": {"role": st.get("lease_role"), "epoch": st.get("lease", 0),
+                   "orch": st.get("orch_inst")}})
+    for line in roster_lines(rows, dead):
+        sys.stderr.write(line + "\n")
     orch_next()
     return 0
 
@@ -2958,8 +3216,11 @@ def build_parser():
     s = add("orch-next", "ORCH: wait for the next event (exit 2 when none)")
     s.add_argument("--timeout", type=int, default=30,
                    help="seconds to wait (default 30)")
+    s.add_argument("--silent-after", type=int, default=SILENT_AFTER_MIN, metavar="MIN",
+                   help="minutes without a frame before a worker is SILENT "
+                   "(default %d)" % SILENT_AFTER_MIN)
     s = add("orch-order", "ORCH: send an order to a worker")
-    s.add_argument("--to", required=True, help="worker handle")
+    s.add_argument("--to", required=True, help="worker handle, or ANY for the shared pool")
     s.add_argument("--task", required=True, help="task word, e.g. VERIFY or REVIEW")
     s.add_argument("--focus", default="", help="what to check (max about 1,000 bytes)")
     s.add_argument("--id", help="order id (default: random)")
@@ -2994,6 +3255,9 @@ def build_parser():
     s.add_argument("--result-after", type=int, default=1800,
                    help="seconds before a claimed order is stalled")
     s = add("orch-status", "ORCH: print workers, orders and the lease as JSON")
+    s.add_argument("--silent-after", type=int, default=SILENT_AFTER_MIN, metavar="MIN",
+                   help="minutes without a frame before a worker is SILENT "
+                   "(default %d)" % SILENT_AFTER_MIN)
     s = add("orch-retire", "ORCH: stop silent alerts for a worker stopped on purpose")
     s.add_argument("worker", help="worker handle to retire; a new join clears it")
     return p
