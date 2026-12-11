@@ -3074,7 +3074,7 @@ def cmd_orch_status(a):
         workers[k] = dict(v)
         if "last_seen" in v:
             workers[k]["last_seen_age"] = int(t - v["last_seen"])
-    rows, dead = fleet_roster(st, t, a.silent_after), dead_orders(st)
+    rows, dead = fleet_roster(st, t, getattr(a, "silent_after", SILENT_AFTER_MIN)), dead_orders(st)
     out({"fleet": Orch("ORCH").fleet, "text": Orch.status_text(st), "workers": workers,
          "attempts": atts, "roster": rows, "dead": dead,
          "lease": {"role": st.get("lease_role"), "epoch": st.get("lease", 0),
