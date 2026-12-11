@@ -45,4 +45,4 @@
 
 - [x] 6.1 README, docs/agents.md, roles, `ct role`; release 1.6.0.
 - [x] 6.2 Full pytest passes; `openspec validate --all` passes; CI green on main.
-- [ ] 6.3 Archive the change (sync delta specs) after release.
+- [x] 6.3 Archive the change (sync delta specs) after release.
