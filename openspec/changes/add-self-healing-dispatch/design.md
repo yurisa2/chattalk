@@ -40,5 +40,5 @@ HUANG; a BIGPICKLE state sat at `/tmp/ct-1000/6fcdc80d799d/worker_state.json`. O
 
 - A pool order can run twice when an old (1.5) worker ignores the drop rule: ORCH CANCELs it on
   its next pass; read-only work makes a double run harmless.
-- Silent handoff can cancel work of an agent that was only slow; the silent limit is 25 minutes
+- Silent handoff can cancel work of an agent that was only slow; the handoff threshold is 60 minutes (`--silent-after`)
   with the clock paused during an ACKed order (1.4 rule), so long orders are safe.

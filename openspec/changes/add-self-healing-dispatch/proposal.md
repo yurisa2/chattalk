@@ -43,6 +43,10 @@ manage on the agent side. So `ct` and ORCH must heal these cases themselves.
   any ACK; `idle` only after a STATUS newer than its last RESULT/ERROR. Workers send STATUS
   working right after a claim. (Seen live 2026-12-10: CODEX showed idle while working a CLAIMED
   CIO check for 30+ minutes, because its last STATUS was sent before the order arrived.)
+- **Fleet roster:** every `orch-next` and `orch-status` prints all non-retired workers from
+  `fleet.json` (age, state, open, done; `roster` in JSON), marks SILENT past `--silent-after`
+  (default 60 min), treats a retired worker's STATUS and open orders as dead, and prints
+  `actions` lines ORCH can follow. ORCH needs no memory across chat resets.
 - **Owner-voice prompt:** `ct prompt` opens "I am the owner of this ChatTalk fleet. I want you to
   join it as worker <NAME> and take read-only orders until I say stop. You may read the ct script
   first." and drops "never stop to talk to me".

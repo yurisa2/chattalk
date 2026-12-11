@@ -30,7 +30,19 @@
   ignored. Tests for each scenario.
 - [ ] 4.2 Worker sends STATUS working with the oid right after its ACK. Test: relay order ACK then STATUS.
 
-## 5. Docs and release
+## 5. Fleet roster
 
-- [ ] 5.1 README, docs/agents.md, roles, `ct role`; release 1.6.0.
-- [ ] 5.2 Full pytest passes; `openspec validate --all` passes; CI green on main.
+- [ ] 5.1 Roster in `orch-next` and `orch-status`, text and JSON (`roster`), retired excluded.
+  Tests: silent for a day still listed; worker with zero orders; all workers live.
+- [ ] 5.2 `--silent-after MIN` (default 60) marks SILENT; handoff uses it. Tests: 61 min is
+  SILENT, exactly 60 is not, flag 10.
+- [ ] 5.3 Retired worker: STATUS ignored, open orders listed dead, cancelled and re-issued to the
+  pool, not counted as live load. Tests: retired worker posting STATUS.
+- [ ] 5.4 `actions` lines in `orch-next` text and JSON. Tests: SILENT and DEAD lines; none when
+  nothing to do.
+
+## 6. Docs and release
+
+- [ ] 6.1 README, docs/agents.md, roles, `ct role`; release 1.6.0.
+- [ ] 6.2 Full pytest passes; `openspec validate --all` passes; CI green on main.
+- [ ] 6.3 Archive the change (sync delta specs) after release.
