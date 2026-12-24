@@ -282,7 +282,7 @@ def test_join_two_fleets_one_user(relay, tmp_path):
     for h in homes:
         for d in (h, os.path.dirname(h), os.path.dirname(os.path.dirname(h))):
             assert os.stat(d).st_mode & 0o777 == 0o700
-        assert h.startswith(str(tmp_path / "xdg") + "/ct-%d/" % os.getuid())
+        assert h.startswith(os.environ["XDG_STATE_HOME"] + "/ct-%d/" % os.getuid())
     r = run_cli(["orch-status"], dict(env, CT_HOME=""))
     assert r.returncode == 6 and "several fleets" in r.stderr
 

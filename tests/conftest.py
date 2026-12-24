@@ -21,6 +21,12 @@ def load_ct():
     return mod
 
 
+@pytest.fixture(autouse=True)
+def state_home(tmp_path_factory, monkeypatch):
+    """ORCH state is durable by default: keep tests out of the real ~/.local/state."""
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path_factory.mktemp("state")))
+
+
 @pytest.fixture
 def ct():
     return load_ct()

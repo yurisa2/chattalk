@@ -23,7 +23,7 @@ import sys
 import time
 
 VERSION = "1.0"
-RELEASE = "1.6.0"
+RELEASE = "1.7.0"
 CT_BIN = os.path.realpath(__file__)
 WAKE_ON = ("CHAT", "RESULT", "ERROR", "ORPHANED", "BLOCKED_DEPENDENCY",
            "WORKER_JOINED", "STALLED", "HUMAN")
@@ -147,6 +147,10 @@ DEFAULT_WAIT = 120          # default `ct next` wait in prompts; longer is opt-i
 TIMEOUT_MAX = 570           # so the tool timeout (N+30)*1000 stays <= 600000 ms
 JOIN_BACKOFF = (15, 30, 60)  # HELLO delays after the first try, then JOIN_RETRY
 JOIN_RETRY = 120
+REHELLO_SLOW = 300          # re-join HELLO period after HELLO_BACKOFF, no cutoff
+REJOIN_ASK = 600            # ORCH asks one unknown (worker, inst) this often
+REBUILD_READ = 5            # seconds ORCH reads the relay to rebuild its roster
+BACKUP_EVERY = 60           # fleet.json.bak is refreshed at most this often
 STUCK_GRACE = 60            # a call is stuck after its timeout plus this many seconds
 SILENT_MIN = 1500           # silent threshold is max(SILENT_MIN, 2.5 * hb)
 SILENT_GRACE = 600          # page line first, owner ALERT this much later
@@ -423,6 +427,43 @@ def runtime_base():
                         "ct-%d" % os.getuid())
 
 
+def state_base():
+    """Durable base (not tmpfs) for ORCH state; None when it cannot be created."""
+    root = os.environ.get("XDG_STATE_HOME") or os.path.join(
+        os.path.expanduser("~"), ".local", "state")
+    p = root
+    while not os.path.lexists(p):
+        nxt = os.path.dirname(p)
+        if nxt == p:
+            return None
+        p = nxt
+    if not os.path.isabs(root) or not os.path.isdir(p) or not os.access(p, os.W_OK):
+        return None
+    return os.path.join(root, "ct-%d" % os.getuid())
+
+
+def migrate_orch(old, new):
+    """Copy an ORCH dir from the runtime base to the durable one, once; the old
+    one stays. fleet.json gets a `recovered` mark so orch-next says so."""
+    ensure_home(os.path.dirname(os.path.dirname(new)))
+    ensure_home(os.path.dirname(new))
+    ensure_home(new)
+    for f in ("config.json", "fleet.json"):
+        try:
+            with open(os.path.join(old, f), "rb") as fh:
+                data = fh.read()
+        except OSError:
+            continue
+        if f == "fleet.json":
+            try:
+                d = json.loads(data.decode("utf-8"))
+                d["recovered"] = {"source": "moved"}
+                data = json.dumps(d, sort_keys=True).encode("utf-8")
+            except ValueError:
+                pass            # a corrupt file moves as it is; the store handles it
+        atomic_write(os.path.join(new, f), data)
+
+
 def home_for(name, fleet=None):
     """CT_HOME, else <base>/ct-<uid>/<fleet>/<HANDLE>. Without a fleet (any
     command but join) the fleet is whichever one holds <HANDLE>; a valid legacy
@@ -431,6 +472,22 @@ def home_for(name, fleet=None):
     if os.environ.get("CT_HOME"):
         return os.environ["CT_HOME"]
     base = runtime_base()
+    if name == "ORCH" and state_base():       # durable: survives reboot and tmpfs wipe
+        sb = state_base()
+        if fleet:
+            return os.path.join(sb, fleet, name)
+        found = sorted(glob.glob(os.path.join(glob.escape(sb), "*", name)))
+        if len(found) == 1:
+            return found[0]
+        if len(found) > 1:
+            raise CtError("%s is joined to several fleets; set CT_HOME" % name)
+        if not found:
+            old = sorted(glob.glob(os.path.join(glob.escape(base), "*", name)))
+            if len(old) == 1:
+                new = os.path.join(sb, os.path.basename(os.path.dirname(old[0])), name)
+                check_dir(old[0])
+                migrate_orch(old[0], new)
+                return new
     if fleet:
         return os.path.join(base, fleet, name)
     found = sorted(glob.glob(os.path.join(glob.escape(base), "*", name)))
@@ -511,17 +568,55 @@ def atomic_write(path, data, mode=0o600):
 class Store(object):
     """JSON state file serialised by flock on state.lock."""
 
-    def __init__(self, home, fname, default):
+    def __init__(self, home, fname, default, backup=False):
         self.path = os.path.join(home, fname)
         self.lockpath = os.path.join(home, "state.lock")
         self.default = default
+        self.backup = backup
+        self.src = "main"
+
+    @staticmethod
+    def _load(path):
+        with open(path, "rb") as f:
+            return json.loads(f.read().decode("utf-8"))
 
     def read(self):
+        """With backup=True a file that does not parse falls back to <file>.bak,
+        else to an empty state that asks for a relay rebuild; src says which."""
+        self.src = "main"
         try:
-            with open(self.path, "rb") as f:
-                return json.loads(f.read().decode("utf-8"))
+            return self._load(self.path)
         except FileNotFoundError:
             return self.default()
+        except ValueError:
+            if not self.backup:
+                raise
+        try:
+            st = self._load(self.path + ".bak")
+            self.src = "backup"
+            st["needs_rebuild"] = True          # the backup may be a minute old
+        except (OSError, ValueError):
+            st = self.default()
+            self.src = "empty"
+            st["needs_rebuild"] = True
+        st["recovered"] = {"source": self.src}
+        return st
+
+    def refresh_backup(self):
+        """Copy the current good file to .bak when that is missing or stale."""
+        bak = self.path + ".bak"
+        try:
+            if time.time() - os.stat(bak).st_mtime < BACKUP_EVERY:
+                return
+        except OSError:
+            pass
+        try:
+            with open(self.path, "rb") as f:
+                data = f.read()
+            json.loads(data.decode("utf-8"))
+        except (OSError, ValueError):
+            return
+        atomic_write(bak, data)
 
     @contextlib.contextmanager
     def txn(self):
@@ -529,10 +624,15 @@ class Store(object):
         try:
             fcntl.flock(lfd, fcntl.LOCK_EX)
             st = self.read()
+            bad = self.src != "main"
             before = json.dumps(st, sort_keys=True)
             yield st
             after = json.dumps(st, sort_keys=True)
-            if after != before or not os.path.exists(self.path):
+            if bad and os.path.exists(self.path):
+                os.replace(self.path, self.path + ".corrupt")   # keep the evidence
+            if after != before or bad or not os.path.exists(self.path):
+                if self.backup and not bad:
+                    self.refresh_backup()
                 atomic_write(self.path, after.encode("utf-8"))
         finally:
             os.close(lfd)
@@ -773,6 +873,7 @@ class Transport(object):
 class Node(object):
     STATE_FILE = ""
     OUTBOX = "outbox"
+    BACKUP = False
 
     @property
     def fleet(self):
@@ -792,7 +893,8 @@ class Node(object):
                                         self.cfg.get("bearer"), self.home,
                                         self.cfg.get("poll", False),
                                         self.cfg.get("b64", False))
-        self.store = Store(self.home, self.STATE_FILE, self.default_state)
+        self.store = Store(self.home, self.STATE_FILE, self.default_state,
+                           self.BACKUP)
 
     def default_state(self):
         return {"cursor": None, "seen_ids": {}, "mp": {}, "notes": []}
@@ -1027,7 +1129,17 @@ class Worker(Node):
                 return
             if raised and st["state"] == "ACTIVE":   # a new ORCH: join it again
                 st["rehello_at"], st["rehello_tries"] = 0, 0
-        if fr.type == "JOIN_ACK":
+        oi = fr.body.get("orch")
+        if oi and INST_RE.match(oi):       # another ORCH instance: join it again
+            if st.get("orch_inst_seen") not in (None, oi) and st["state"] == "ACTIVE" \
+                    and st.get("rehello_at") is None:
+                st["rehello_at"], st["rehello_tries"] = 0, 0
+            st["orch_inst_seen"] = oi
+        if fr.type == "JOIN_ACK" and fr.body.get("rehello") == "1":
+            if fr.body.get("inst") == st["inst"] and st["state"] == "ACTIVE" \
+                    and st.get("rehello_at") is None:       # ORCH does not know us
+                st["rehello_at"], st["rehello_tries"] = 0, 0
+        elif fr.type == "JOIN_ACK":
             self.on_join_ack(st, fr)
         elif fr.type == "SUPERSEDE":
             if fr.body.get("inst") == st["inst"]:
@@ -1225,15 +1337,14 @@ class Worker(Node):
             if st["state"] == "ACTIVE" and st.get("rehello_at") is not None \
                     and t >= st["rehello_at"]:
                 tries = st.get("rehello_tries", 0)
-                if tries >= len(HELLO_BACKOFF):
-                    st["rehello_at"] = None
-                else:
-                    st["outbox"] = [x for x in st["outbox"]
-                                    if x["wire"].split("|")[5] != "HELLO"]
-                    self.queue(st, self.frame("ORCH", "HELLO", {
-                        "inst": st["inst"], "hb": self.hb()}))
-                    st["rehello_at"] = t + HELLO_BACKOFF[tries]
-                    st["rehello_tries"] = tries + 1
+                st["outbox"] = [x for x in st["outbox"]
+                                if x["wire"].split("|")[5] != "HELLO"]
+                self.queue(st, self.frame("ORCH", "HELLO", {
+                    "inst": st["inst"], "hb": self.hb()}))
+                # no cutoff: after the backoff steps, one HELLO per REHELLO_SLOW
+                st["rehello_at"] = t + (HELLO_BACKOFF[tries]
+                                        if tries < len(HELLO_BACKOFF) else REHELLO_SLOW)
+                st["rehello_tries"] = tries + 1
                 return
             if st["state"] != "JOINING":
                 return
@@ -1674,6 +1785,7 @@ def roster_lines(rows, dead):
 class Orch(Node):
     STATE_FILE = "fleet.json"
     OUTBOX = "pending_controls"
+    BACKUP = True
 
     def default_state(self):
         return {"cursor": None, "workers": {}, "retired_insts": [],
@@ -1683,7 +1795,8 @@ class Orch(Node):
                 "orch_turn": None, "pending_wake": [], "orch_inst": None,
                 "lease": 0, "lease_seen": 0, "lease_other": None,
                 "lease_role": None, "lease_ttl": DEFAULT_LEASE_TTL,
-                "claim_until": 0, "lease_renew_at": 0, "plain_outbox": []}
+                "claim_until": 0, "lease_renew_at": 0, "plain_outbox": [],
+                "needs_rebuild": True}
 
     # ---- lease (one active ORCH per fleet) ---------------------------------
     # lease_role: None = no lease protocol (interactive ORCH), claiming, holder,
@@ -1706,7 +1819,10 @@ class Orch(Node):
 
     @staticmethod
     def lease_body(st):
-        return {"lease": st["lease"]} if st.get("lease") else {}
+        d = {"lease": st["lease"]} if st.get("lease") else {}
+        if st.get("orch_inst"):
+            d["orch"] = st["orch_inst"]        # workers re-join a different ORCH
+        return d
 
     def start_lease(self, ttl):
         with self.store.txn() as st:
@@ -1986,6 +2102,8 @@ class Orch(Node):
         st["seen_ids"][fr.id] = fr.ts
         prune_seen(st["seen_ids"])
         self.touch(st, fr)
+        if fr.type in ("STATUS", "ACK", "RESULT", "ERROR"):
+            self.ask_rejoin(st, fr)
         if fr.type == "STATUS":
             self.on_status(st, fr)
         elif fr.type == "ACK":
@@ -2003,6 +2121,26 @@ class Orch(Node):
                 body, text = r
                 self.emit(st, "CHAT", re=body.get("hid", fr.id), text=text)
 
+    def ask_rejoin(self, st, fr):
+        """A fresh frame from a worker ORCH does not know: ask it to HELLO again
+        (JOIN_ACK rehello=1, ignored by workers before 1.7), once per REJOIN_ASK."""
+        inst, t = fr.body.get("inst", ""), now()
+        w = st["workers"].get(fr.frm)
+        if not INST_RE.match(inst) or fr.frm in RESERVED \
+                or not WORKER_RE.match(fr.frm) or (w and w["inst"] == inst) \
+                or inst in st["retired_insts"] or t - fr.ts > REJOIN_ASK:
+            return
+        asked = st.setdefault("rejoin_asked", {})
+        key = "%s|%s" % (fr.frm, inst)
+        if t - asked.get(key, 0) < REJOIN_ASK:
+            return
+        asked[key] = int(t)
+        for k in sorted(asked, key=asked.get)[:-50]:
+            del asked[k]
+        self.queue(st, self.frame(fr.frm, "JOIN_ACK", dict({
+            "inst": inst, "rehello": "1"}, **self.lease_body(st)),
+            fid="RJ-%s-%s" % (new_id()[:8], inst[-4:])))
+
     @staticmethod
     def touch(st, fr):
         """Any valid frame of the worker's current instance counts as heard."""
@@ -2010,6 +2148,10 @@ class Orch(Node):
         if w and not w.get("retired") and fr.type in ("ACK", "RESULT", "ERROR", "STATUS") \
                 and fr.body.get("inst") == w["inst"]:
             w["last_seen"] = max(w.get("last_seen", 0), min(fr.ts, int(now())))
+            try:                       # the worker's own gen wins (rebuilt rosters)
+                w["gen"] = max(w["gen"], int(fr.body.get("gen", 0)))
+            except ValueError:
+                pass
 
     @staticmethod
     def on_status(st, fr):
@@ -2103,6 +2245,7 @@ class Orch(Node):
         w = st["workers"].get(fr.frm)
         if w:
             w["done_at"] = min(fr.ts, int(now()))
+        redo = {"redelivered": True} if fr.ts < st.get("rebuilt_at", 0) else {}
         if fr.type == "RESULT":
             self.terminate(st, att, "RESULT", verdict=fr.body.get("verdict", ""),
                            link=fr.body.get("link", ""), note=fr.body.get("note", ""))
@@ -2116,11 +2259,11 @@ class Orch(Node):
                 att.update(cut)
             self.emit(st, "RESULT", oid=att["id"], worker=att["worker"],
                       verdict=att["verdict"], link=att["link"], note=att["note"],
-                      **cut)
+                      **cut, **redo)
         else:
             self.terminate(st, att, "ERROR", reason=fr.body.get("reason", ""))
             self.emit(st, "ERROR", oid=att["id"], worker=att["worker"],
-                      reason=att["reason"])
+                      reason=att["reason"], **redo)
         self.eval_deps(st)
 
     # ---- operator control --------------------------------------------------------------
@@ -2472,6 +2615,186 @@ class Orch(Node):
         """Startup: pending controls first; honours paused/halt_epoch state."""
         return self.flush()
 
+    # ---- state recovery (see openspec orch-state-recovery) ---------------------
+    # shortcut: --after held orders, retired marks, events and notes live only in
+    # fleet.json (and its .bak); a rebuild from the relay cannot bring them back.
+    def ensure_state(self):
+        """CLI entry: give ORCH an instance id and, when its state is new, lost or
+        restored from a backup, rebuild the roster from the relay once."""
+        with self.store.txn() as st:
+            if not st.get("orch_inst"):
+                st["orch_inst"] = new_inst()
+            need = st.get("needs_rebuild")
+        if need:
+            self.rebuild()
+
+    def read_relay(self):
+        frames, resumes = [], []
+        try:
+            for _cur, line, meta in self.t.stream(None, REBUILD_READ):
+                try:
+                    frames.append(parse_wire(self.key, line))
+                except CodecError:
+                    if "ct-mirror" in (meta.get("tags") or []) \
+                            and line.strip() == "Resumed.":
+                        resumes.append(int(meta.get("time") or 0))
+        except OSError:
+            pass
+        return frames, resumes
+
+    def rebuild(self):
+        """Learn workers, open orders, halt state and lease from the retained
+        relay and merge them into the state. Merge only: nothing known changes.
+        Replaying the same frames afterwards (cursor stays None) applies ACK,
+        RESULT, ERROR and STATUS through the normal handlers."""
+        frames, resumes = self.read_relay()
+        if not frames:
+            return              # unreachable or empty relay: try again next time
+        t = int(now())
+        insts, order_fr, cancelled = {}, [], set()
+        gone, halt, halt_ts, lease, halt_all = {}, 0, 0, 0, 0
+        resume_ts = max(resumes or [0])
+        for fr in frames:
+            b = fr.body
+            try:
+                halt = max(halt, int(b.get("halt_epoch", 0)))
+                lease = max(lease, int(b.get("lease", 0)))
+            except ValueError:
+                pass
+            if fr.frm == "ORCH":
+                if fr.type == "CANCEL":
+                    if b.get("scope") == "ALL":
+                        halt_ts = max(halt_ts, fr.ts)
+                        halt_all = max(halt_all, int(b.get("halt_epoch", 0) or 0))
+                    elif b.get("oid"):
+                        cancelled.add(b["oid"])
+                elif fr.type == "REPLY" and b.get("text", "").startswith("resumed"):
+                    resume_ts = max(resume_ts, fr.ts)
+                elif fr.type == "ORDER":
+                    order_fr.append(fr)
+                    ti = b.get("target_inst", "")
+                    if INST_RE.match(ti):
+                        self.learn(insts, fr.to, ti, fr.ts, b.get("target_gen"))
+                elif fr.type == "JOIN_ACK" and INST_RE.match(b.get("inst", "")) \
+                        and not b.get("rehello"):
+                    self.learn(insts, fr.to, b["inst"], fr.ts, b.get("gen"))
+                elif fr.type == "SUPERSEDE" and INST_RE.match(b.get("inst", "")):
+                    gone.setdefault(fr.to, set()).add(b["inst"])
+            elif fr.to == "ORCH" and INST_RE.match(b.get("inst", "")) \
+                    and fr.type in ("HELLO", "STATUS", "ACK", "RESULT", "ERROR"):
+                rec = self.learn(insts, fr.frm, b["inst"], fr.ts, b.get("gen"))
+                if fr.type == "HELLO":
+                    try:
+                        rec["hb"] = min(max(int(b.get("hb", 0)), 0), HB_RANGE[1])
+                    except ValueError:
+                        pass
+                elif fr.type == "STATUS" and fr.ts >= rec.get("st_ts", 0):
+                    rec.update(st_ts=fr.ts, state=b.get("state"), oid=b.get("oid"))
+        with self.store.txn() as st:
+            known = len(st["workers"])
+            st["rebuilt_at"] = t
+            st["halt_epoch"] = max(st["halt_epoch"], halt)
+            if halt_ts and halt_ts >= resume_ts:
+                st["paused"] = True           # a wrong pause costs one resume
+            st["lease_seen"] = max(st.get("lease_seen", 0), lease)
+            if st.get("lease_role") is None and not st.get("lease"):
+                st["lease"] = lease           # keep fenced workers listening
+            for name, byinst in sorted(insts.items()):
+                self.rebuild_worker(st, name, byinst, gone.get(name, set()), t)
+            self.rebuild_orders(st, order_fr, cancelled, halt_all, t)
+            for name, w in sorted(st["workers"].items()):
+                self.rebuild_working(st, name, w, insts, t)
+            st["needs_rebuild"] = False
+            if len(st["workers"]) > known or st.get("recovered"):
+                st.setdefault("recovered", {"source": "empty"})
+
+    @staticmethod
+    def learn(insts, name, inst, ts, gen):
+        rec = insts.setdefault(name, {}).setdefault(inst, {"ts": 0, "gen": 0})
+        rec["ts"] = max(rec["ts"], ts)
+        try:
+            rec["gen"] = max(rec["gen"], int(gen or 0))
+        except ValueError:
+            pass
+        return rec
+
+    def rebuild_worker(self, st, name, byinst, gone, t):
+        if name in RESERVED or not WORKER_RE.match(name):
+            return
+        live = dict((i, r) for i, r in byinst.items()
+                    if i not in gone and i not in st["retired_insts"])
+        inst = max(live, key=lambda k: live[k]["ts"]) if live else None
+        if name not in st["workers"]:
+            for i in byinst:               # every other instance is old news
+                if i != inst and i not in st["retired_insts"]:
+                    st["retired_insts"].append(i)
+            st["retired_insts"] = st["retired_insts"][-500:]
+        if name in st["workers"] or not live:
+            return
+        gen = live[inst]["gen"]
+        if gen <= 0:
+            gen = max([r["gen"] for r in byinst.values()] or [0]) + 1
+        w = {"inst": inst, "gen": gen, "joined": t, "hb": live[inst].get("hb", 0),
+             "last_seen": t, "recovered": True}
+        st["workers"][name] = w
+        self.emit(st, "WORKER_JOINED", worker=name, gen=gen, recovered=True)
+
+    def rebuild_orders(self, st, order_fr, cancelled, halt_all, t):
+        for fr in order_fr:
+            b = fr.body
+            if fr.id in st["attempts"]:
+                continue
+            pool = b.get("pool") == "1" and fr.to == "*"
+            try:
+                oh = int(b.get("halt_epoch", 0))
+            except ValueError:
+                oh = 0
+            att = {"id": fr.id, "seq": len(st["attempts"]),
+                   "worker": "*" if pool else fr.to, "task": b.get("task", ""),
+                   "focus": b.get("focus", ""), "state": DISPATCHED, "deps": [],
+                   "held": False, "unblock_on": list(DEFAULT_UNBLOCK), "wire": None,
+                   "outcome": None, "published": True, "recovered": True,
+                   "dispatched_at": min(fr.ts, t)}
+            if pool:
+                att["pool"] = True
+            w = st["workers"].get(fr.to)
+            if fr.id in cancelled or oh < halt_all:
+                self.terminate(st, att, "CANCELLED")
+            elif not pool and (not w or w["inst"] != b.get("target_inst")):
+                self.terminate(st, att, "ORPHANED")
+            else:
+                if not pool:
+                    att["inst"], att["gen"] = w["inst"], w["gen"]
+                if not self.build_order(st, att):
+                    self.terminate(st, att, "ORPHANED")
+            st["attempts"][fr.id] = att
+
+    def rebuild_working(self, st, name, w, insts, t):
+        """A worker still on an order no ORDER frame explains (it fell out of the
+        relay window): keep it as a CLAIMED stub so its RESULT is accepted."""
+        rec = insts.get(name, {}).get(w["inst"], {})
+        oid = rec.get("oid")
+        if rec.get("state") != "working" or not oid or oid in st["attempts"]:
+            return
+        st["attempts"][oid] = {
+            "id": oid, "seq": len(st["attempts"]), "worker": name, "task": "UNKNOWN",
+            "focus": "", "state": CLAIMED, "deps": [], "held": False,
+            "unblock_on": list(DEFAULT_UNBLOCK), "wire": None, "outcome": None,
+            "published": True, "recovered": True, "inst": w["inst"], "gen": w["gen"],
+            "dispatched_at": t, "claimed_at": t}
+
+    def recovered_line(self):
+        """One RECOVERED line, once, saying what ORCH rebuilt or restored."""
+        with self.store.txn() as st:
+            rec = st.pop("recovered", None)
+            if not rec:
+                return None
+            names = sorted(n for n, w in st["workers"].items() if not w.get("retired"))
+            n_open = sum(1 for a in st["attempts"].values() if a["state"] < TERMINAL)
+            n_done = len(st["attempts"]) - n_open
+        return "RECOVERED source=%s workers=%d (%s) orders=%d open, %d finished" % (
+            rec.get("source", "empty"), len(names), ", ".join(names), n_open, n_done)
+
     def next_event(self, timeout=30):
         deadline = time.time() + timeout
         self.require_lease(self.store.read())
@@ -2642,6 +2965,7 @@ class Orch(Node):
                  result_after=1800, max_loops=None, lease_ttl=DEFAULT_LEASE_TTL):
         self.proc = None
         with self.single_instance():
+            self.ensure_state()
             self.recover_turn()
             self.start_lease(lease_ttl)
             self.recover()
@@ -2978,9 +3302,13 @@ def show_roster(o, e, actions, silent_after):
 
 def cmd_orch_next(a):
     o = Orch("ORCH")
+    o.ensure_state()             # a lost or new state is rebuilt from the relay
     o.require_lease(o.store.read())
     o.recover()
     o.poll(2)                    # new frames count before any healing
+    line = o.recovered_line()
+    if line:
+        sys.stderr.write(line + "\n")
     actions = o.heal(a.silent_after)
     e = o.next_event(a.timeout)
     show_roster(o, e or {"event": "NONE"}, actions, a.silent_after)
@@ -2990,6 +3318,7 @@ def cmd_orch_next(a):
 
 def cmd_orch_order(a):
     o = Orch("ORCH")
+    o.ensure_state()
     split = lambda s: [x for x in (s or "").split(",") if x]
     oid = o.create_order(a.to, a.task, a.focus, a.id, split(a.after),
                          split(a.unblock_on) or DEFAULT_UNBLOCK, a.retry_of)
@@ -3040,6 +3369,7 @@ def cmd_reply(a):
 
 def cmd_watch(a):
     o = Orch("ORCH")
+    o.ensure_state()
     o.poll(2)               # unread STATUS frames must count before any silent alert
     out({"stalled": o.watch(a.ack_after, a.result_after)})
     orch_next()
@@ -3055,6 +3385,7 @@ def attempt_age(v, t):
 
 
 def cmd_orch_status(a):
+    Orch("ORCH").ensure_state()
     st = Orch("ORCH").store.read()
     t = now()
     atts = {}
