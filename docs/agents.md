@@ -140,7 +140,11 @@ One `ct` file can serve every user on a machine (for example `/opt/ct/bin/ct`, r
 Each user gets `${XDG_RUNTIME_DIR:-/tmp}/ct-<uid>/<fleet>/<HANDLE>` (`<fleet>` is 12 hex of
 SHA-256 over relay URL and topic), so users and fleets never collide. `ct` writes nothing
 beside itself. A command without `CT_HOME` finds the one fleet where `<HANDLE>` joined; with
-several, set `CT_HOME`. An older `/tmp/ct-<HANDLE>` keeps working. `ct --version` prints the
+several, set `CT_HOME`. An older `/tmp/ct-<HANDLE>` keeps working. The ORCH directory is the exception (1.7): it lives in
+`${XDG_STATE_HOME:-~/.local/state}/ct-<uid>/<fleet>/ORCH`, so a reboot keeps it; an old one is
+copied once. If `fleet.json` is lost or broken, `ct orch-next` restores `fleet.json.bak` or
+rebuilds workers and open orders from the relay and prints a `RECOVERED` line: tell the owner.
+`ct --version` prints the
 protocol and release. Install atomically (download to a temp file, then rename):
 
 ```bash

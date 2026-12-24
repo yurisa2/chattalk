@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yurisa2/chattalk/actions/workflows/ci.yml/badge.svg)](https://github.com/yurisa2/chattalk/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-CT1 protocol, release 1.6.0.
+CT1 protocol, release 1.7.0.
 
 A tiny coordination layer for several AI agent sessions. One file, `bin/ct`,
 Python 3.9+ standard library plus `curl`. No pip dependencies.
@@ -134,7 +134,7 @@ Tokens: `ct mint` prints a `ct2_` token, the old body plus 8 check characters. A
 
 Options on `join`: `--server URL`, `--bearer TOKEN` (or env `CT_BEARER`; `CT_BEARER=... ct mint --server URL` embeds it in the token), `--poll` (for relays without streaming, such as [AgentNtfy](https://github.com/yurisa2/agentntfy)). `CT_HOME` overrides the
 runtime directory (default `${XDG_RUNTIME_DIR:-/tmp}/ct-<uid>/<fleet>/<HANDLE>`, where `<fleet>` is
-12 hex of SHA-256 over relay URL and topic; an existing `/tmp/ct-<HANDLE>` still works).
+12 hex of SHA-256 over relay URL and topic; an existing `/tmp/ct-<HANDLE>` still works). The ORCH directory is durable: `${XDG_STATE_HOME:-~/.local/state}/ct-<uid>/<fleet>/ORCH`, copied once from the old runtime location; `fleet.json` keeps a rolling `fleet.json.bak`, and an ORCH with no state rebuilds its roster from the relay (`RECOVERED ...` line in `ct orch-next`).
 
 Plain replies are cut at the relay limit: 4,096 bytes on ntfy.sh and unknown relays, 60,000 on AgentNtfy.
 
